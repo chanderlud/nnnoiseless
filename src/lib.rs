@@ -202,6 +202,7 @@ mod tests {
         compare(&output, &reference_output);
     }
 
+    #[cfg(feature = "dasp")]
     #[test]
     fn compare_signal_to_reference() {
         use dasp::signal::{self, Signal};

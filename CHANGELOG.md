@@ -3,6 +3,12 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- `cargo test --no-default-features` and `--features dasp` now build: the dasp-dependent test
+  and the CLI integration test are gated on the features they need.
+
 ## [0.5.2] - 2025-12-18
 
 ### Fixed

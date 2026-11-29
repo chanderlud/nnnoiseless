@@ -13,8 +13,12 @@ jobs:
 
     steps:
     - uses: actions/checkout@v2
+    - name: Check formatting
+      run: cargo fmt -- --check
     - name: Build
       run: cargo build --verbose
+    - name: Build without default features
+      run: cargo build --verbose --no-default-features
     - name: Run tests
       run: cargo test --verbose
     - name: Install cargo-c
