@@ -123,3 +123,69 @@ impl Biquad {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f32_biquad_tracks_the_f64_recurrence_over_a_long_input() {
+        // ~filter~ moved from f64 to f32 intermediates for vectorisation. Over two seconds of
+        // full-scale noise, every sample must stay within a few ulps of the f64 recurrence, and
+        // the error must not grow with time (the poles here are close to the unit circle).
+        let mut x = 0x1234_5678_9ABC_DEF0u64;
+        let input: Vec<f32> = (0..2 * 48_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                f32::from_bits(((x >> 40) & 0x007F_FFFF) as u32 | 0x3F80_0000) - 1.5
+            })
+            .collect();
+
+        let mut mem = [0.0f32; 2];
+        let mut out = vec![0.0f32; input.len()];
+        // Feed it in FRAME_SIZE chunks with shared state, as the denoiser does.
+        for (chunk, out_chunk) in input.chunks_exact(480).zip(out.chunks_exact_mut(480)) {
+            BIQUAD_HP.filter(out_chunk, &mut mem, chunk);
+        }
+
+        let (b0, b1, a0, a1) = (
+            BIQUAD_HP.b[0] as f64,
+            BIQUAD_HP.b[1] as f64,
+            BIQUAD_HP.a[0] as f64,
+            BIQUAD_HP.a[1] as f64,
+        );
+        let (mut m0, mut m1) = (0.0f64, 0.0f64);
+        let mut max_err_first_half = 0.0f32;
+        let mut max_err_second_half = 0.0f32;
+        for (i, (&sample, &got)) in input.iter().zip(&out).enumerate() {
+            let sample = sample as f64;
+            let y = sample + m0;
+            m0 = m1 + (b0 * sample - a0 * y);
+            m1 = b1 * sample - a1 * y;
+            let err = (got - y as f32).abs();
+            if i < input.len() / 2 {
+                max_err_first_half = max_err_first_half.max(err);
+            } else {
+                max_err_second_half = max_err_second_half.max(err);
+            }
+        }
+        // An f32 recurrence with poles at radius ~0.998 settles at an error of about 2e-4 per
+        // unit of input here, which is an order of magnitude below the model's own i8 weight
+        // quantisation (1/256) and far below anything audible. Anything structural (a swapped
+        // coefficient, a missing term) is off by O(1). The second half must not be worse than the
+        // first: that would be drift.
+        assert!(
+            max_err_first_half < 1e-3,
+            "max error {}",
+            max_err_first_half
+        );
+        assert!(
+            max_err_second_half <= max_err_first_half * 1.5 + 1e-6,
+            "drift: {} -> {}",
+            max_err_first_half,
+            max_err_second_half
+        );
+    }
+}

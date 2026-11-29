@@ -33,6 +33,14 @@ path = "src/training.rs"
 bench = false
 required-features = ["train"]
 
+[[example]]
+name = "batch_denoise_wav"
+required-features = ["anyhow", "hound"]
+
+[[test]]
+name = "cli"
+required-features = ["bin"]
+
 [[bench]]
 name = "sin"
 harness = false

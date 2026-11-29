@@ -350,14 +350,99 @@ fn transform_input(
     crate::compute_band_corr(ex, x, x);
 }
 
-fn recent_input_slice<'a>(
-    input_mem: &'a [f32; INPUT_MEM_STORAGE_SIZE],
+fn recent_input_slice(
+    input_mem: &[f32; INPUT_MEM_STORAGE_SIZE],
     input_head: usize,
     len: usize,
     lag: usize,
-) -> &'a [f32] {
+) -> &[f32] {
     assert!(len + lag <= INPUT_MEM_SIZE);
     let start = INPUT_MEM_SIZE - (len + lag);
     let idx = input_head + start;
     &input_mem[idx..idx + len]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_frame(&mut self, frame: &mut [f32]) {
+            for x in frame.iter_mut() {
+                let mut v = self.0;
+                v ^= v << 13;
+                v ^= v >> 7;
+                v ^= v << 17;
+                self.0 = v;
+                *x = f32::from_bits(((v >> 40) & 0x007F_FFFF) as u32 | 0x3F80_0000) - 1.5;
+            }
+        }
+    }
+
+    /// Every window the denoiser reads must equal the corresponding tail of a plain history,
+    /// however the ring buffer's head is positioned. The head advances by FRAME_SIZE modulo
+    /// INPUT_MEM_SIZE, which are coprime-ish (gcd 32), so it visits 256 distinct offsets and the
+    /// first wrap lands mid-frame; 2_000 frames cycle through all of them many times.
+    fn assert_windows_match_history(features: &DenoiseFeatures, history: &[f32]) {
+        let head = features.input_mem_head;
+        assert_eq!(
+            recent_input_slice(&features.input_mem, head, PITCH_BUF_SIZE, 0),
+            &history[history.len() - PITCH_BUF_SIZE..],
+            "pitch buffer"
+        );
+        assert_eq!(
+            recent_input_slice(&features.input_mem, head, WINDOW_SIZE, 0),
+            &history[history.len() - WINDOW_SIZE..],
+            "fft window"
+        );
+        // PITCH_MAX_PERIOD is 768, so this spans the whole lag range the pitch search uses.
+        for lag in [1, 17, 100, 400, crate::PITCH_MAX_PERIOD] {
+            assert_eq!(
+                recent_input_slice(&features.input_mem, head, WINDOW_SIZE, lag),
+                &history[history.len() - WINDOW_SIZE - lag..history.len() - lag],
+                "fft window lagged by {}",
+                lag
+            );
+        }
+    }
+
+    #[test]
+    fn shift_input_ring_buffer_matches_a_plain_history() {
+        let mut features = DenoiseFeatures::new();
+        let mut history = Vec::new();
+        let mut rng = Rng(0xDEAD_BEEF);
+        let mut frame = [0.0f32; FRAME_SIZE];
+        for _ in 0..2_000 {
+            rng.next_frame(&mut frame);
+            features.shift_input(&frame);
+            history.extend_from_slice(&frame);
+            if history.len() >= PITCH_BUF_SIZE {
+                assert_windows_match_history(&features, &history);
+            }
+        }
+    }
+
+    #[test]
+    fn shift_and_filter_input_matches_filtering_whole_frames() {
+        // The filtered variant runs the high-pass over each frame in up to two pieces, split
+        // wherever the ring buffer wraps, with one shared filter state. That must give exactly
+        // the same samples as filtering each frame in one go.
+        let mut features = DenoiseFeatures::new();
+        let mut expected = Vec::new();
+        let mut reference_mem = [0.0f32; 2];
+        let mut rng = Rng(0xC0FF_EE00);
+        let mut frame = [0.0f32; FRAME_SIZE];
+        let mut filtered = vec![0.0f32; FRAME_SIZE];
+        for _ in 0..2_000 {
+            rng.next_frame(&mut frame);
+            features.shift_and_filter_input(&frame);
+            crate::util::BIQUAD_HP.filter(&mut filtered, &mut reference_mem, &frame);
+            expected.extend_from_slice(&filtered);
+            if expected.len() >= PITCH_BUF_SIZE {
+                assert_windows_match_history(&features, &expected);
+            }
+        }
+    }
 }
