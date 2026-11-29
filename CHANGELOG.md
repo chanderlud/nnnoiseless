@@ -3,6 +3,31 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- SIMD kernels for the neural network's weight-matrix multiply-accumulate: AVX and AVX2+FMA
+  with run-time dispatch on x86_64, wasm32 `simd128` when that target feature is enabled, and
+  a scalar loop elsewhere that the compiler can vectorise. On an AVX2 machine this roughly
+  halves the time spent per frame; see the README.
+- End-to-end benchmarks (`cargo bench`) and a kernel test suite checked against an f64
+  reference.
+- `examples/batch_denoise_wav.rs` denoises a directory of 48 kHz WAV files.
+
+### Changed
+- **Breaking:** `DenoiseFeatures::x` and `DenoiseFeatures::p` are now `Vec<Complex<f32>>`
+  (from `num-complex`) instead of `easyfft::DynRealDft<f32>`. `easyfft` is replaced by
+  `realfft` and `rustfft` directly, which lets wasm32 builds enable rustfft's `wasm_simd`.
+- `DenoiseFeatures` keeps its input history in a mirrored ring buffer instead of shifting
+  the whole buffer on every frame.
+- The biquad filters compute in `f32` rather than `f64`.
+- The DCT normalisation constant is precomputed.
+- The `[profile.release]` table is gone from the manifest: cargo ignores profiles declared by
+  dependencies, and consumers own their own.
+
+### Fixed
+- `cargo test --no-default-features` and `--features dasp` now build.
+
 ## [0.5.2] - 2025-12-18
 
 ### Fixed
