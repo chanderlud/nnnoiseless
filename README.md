@@ -87,11 +87,21 @@ more information.
 
 ## Performance and SIMD
 
-The neural network's weight-matrix multiply-accumulate is the hot loop, and on `x86_64` it
-has hand-written kernels, chosen at run time: AVX2+FMA where the CPU has both, otherwise
-AVX, otherwise a portable scalar loop. No build flags are needed and the binary still runs
-on older CPUs. Everywhere else the scalar loop is written so the compiler can vectorise it
-with the target's baseline instructions.
+The neural network's weight-matrix multiply-accumulate is the hot loop, and it has
+hand-written kernels:
+
+- On `x86_64` the kernel is chosen at run time: AVX2+FMA where available, otherwise AVX,
+  otherwise a portable scalar loop. No build flags are needed and the binary still runs on
+  older CPUs.
+- On `wasm32` the `simd128` kernel is compiled in only when you enable the target feature:
+
+  ```sh
+  RUSTFLAGS="-C target-feature=+simd128" cargo build --target wasm32-unknown-unknown --release
+  ```
+
+  Without it you get the scalar loop.
+- Everywhere else the scalar loop is written so the compiler can vectorise it with the
+  target's baseline instructions.
 
 All backends compute the same sums; they differ only in floating-point rounding, and every
 backend except the FMA one produces bit-identical results.

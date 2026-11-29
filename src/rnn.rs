@@ -416,10 +416,10 @@ impl<'a> SubMatrix<'a> {
     /// Inputs beyond the matrix's row count and outputs at or past column `stride` are left
     /// alone, so callers may pass buffers larger than the matrix covers.
     ///
-    /// On x86_64 the backend is chosen at run time; everywhere else a portable scalar loop is
-    /// used. Backends differ only in floating-point rounding: the fused-multiply-add backend
-    /// rounds each product-add once instead of twice, so its results stay within a few ulps of
-    /// the scalar loop.
+    /// The backend is chosen at run time on x86_64 and at compile time on wasm32 (the `simd128`
+    /// target feature); everywhere else a portable scalar loop is used. Backends differ only in
+    /// floating-point rounding: the fused-multiply-add backend rounds each product-add once
+    /// instead of twice, so its results stay within a few ulps of the scalar loop.
     #[inline]
     fn mul_add(&self, output: &mut [f32], input: &[f32]) {
         let input_len = input.len().min(self.rows());
@@ -440,6 +440,14 @@ impl<'a> SubMatrix<'a> {
                 unsafe {
                     return self.mul_add_avx(output, input);
                 }
+            }
+        }
+
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            // SAFETY: the `simd128` target feature is enabled for the whole crate.
+            unsafe {
+                return self.mul_add_wasm(output, input);
             }
         }
 
@@ -543,6 +551,63 @@ impl<'a> SubMatrix<'a> {
             let out = output[col..].as_mut_ptr();
             _mm256_storeu_ps(out, _mm256_add_ps(_mm256_loadu_ps(out), acc0));
             _mm256_storeu_ps(out.add(8), _mm256_add_ps(_mm256_loadu_ps(out.add(8)), acc1));
+            col += CHUNK;
+        }
+
+        self.mul_add_scalar_from(output, input, col)
+    }
+
+    /// wasm32 SIMD kernel: 16 columns at a time as four 4-wide accumulators.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[target_feature(enable = "simd128")]
+    unsafe fn mul_add_wasm(&self, output: &mut [f32], input: &[f32]) {
+        use core::arch::wasm32::*;
+
+        let base = self.offset;
+        let stride = self.stride;
+        let data = self.data.as_ptr();
+        const CHUNK: usize = 16;
+        let mut col = 0;
+
+        while col + CHUNK <= output.len() {
+            let mut acc0 = f32x4_splat(0.0);
+            let mut acc1 = f32x4_splat(0.0);
+            let mut acc2 = f32x4_splat(0.0);
+            let mut acc3 = f32x4_splat(0.0);
+
+            for (row, &x) in input.iter().enumerate() {
+                // SAFETY: `base + col + CHUNK <= stride` and `row < rows`, so this reads 16
+                // bytes inside `self.data`.
+                let w = v128_load(data.add(row * stride + base + col) as *const _);
+                let w_lo = i16x8_extend_low_i8x16(w);
+                let w_hi = i16x8_extend_high_i8x16(w);
+                let x = f32x4_splat(x);
+                acc0 = f32x4_add(
+                    acc0,
+                    f32x4_mul(f32x4_convert_i32x4(i32x4_extend_low_i16x8(w_lo)), x),
+                );
+                acc1 = f32x4_add(
+                    acc1,
+                    f32x4_mul(f32x4_convert_i32x4(i32x4_extend_high_i16x8(w_lo)), x),
+                );
+                acc2 = f32x4_add(
+                    acc2,
+                    f32x4_mul(f32x4_convert_i32x4(i32x4_extend_low_i16x8(w_hi)), x),
+                );
+                acc3 = f32x4_add(
+                    acc3,
+                    f32x4_mul(f32x4_convert_i32x4(i32x4_extend_high_i16x8(w_hi)), x),
+                );
+            }
+
+            // SAFETY: `col + CHUNK <= output.len()`, so these address 16 f32 inside `output`.
+            let out = output[col..].as_mut_ptr();
+            for (k, acc) in [acc0, acc1, acc2, acc3].iter().copied().enumerate() {
+                v128_store(
+                    out.add(4 * k) as *mut _,
+                    f32x4_add(v128_load(out.add(4 * k) as *const _), acc),
+                );
+            }
             col += CHUNK;
         }
 
@@ -756,6 +821,13 @@ mod tests {
             unsafe { self.matrix().mul_add_avx2_fma(&mut out, input) };
             out
         }
+
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        fn run_wasm(&self) -> Vec<f32> {
+            let (mut out, input) = self.clipped();
+            unsafe { self.matrix().mul_add_wasm(&mut out, input) };
+            out
+        }
     }
 
     /// Model shapes plus awkward ones: every SIMD tail length, the last column, offsets past
@@ -940,6 +1012,25 @@ mod tests {
             }
             for case in cases() {
                 assert_eq!(case.run_scalar(), case.run_avx(), "{}", case.name);
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    test_on_all_targets! {
+        fn wasm_simd_matches_reference() {
+            for case in cases() {
+                assert_values_match("wasm-simd128", &case, &case.run_wasm());
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    test_on_all_targets! {
+        /// Same argument as for AVX: mul-then-add, so bit-identical to the scalar loop.
+        fn wasm_simd_is_bit_identical_to_scalar() {
+            for case in cases() {
+                assert_eq!(case.run_scalar(), case.run_wasm(), "{}", case.name);
             }
         }
     }

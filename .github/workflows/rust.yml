@@ -35,3 +35,33 @@ jobs:
           cargo run --bin nnnoiseless test_data/testing.raw out_rust.raw
           ./rnnoise_demo test_data/testing.raw out_c.raw
           diff out_rust.raw out_c.raw
+
+  wasm:
+    # The wasm32 SIMD kernel is compiled only with +simd128, so neither the native job nor a
+    # plain wasm build exercises it. Build both flavours and run the library tests in wasm-bindgen-test-runner.
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install wasm32 target
+      run: rustup target add wasm32-unknown-unknown
+    - name: Build without SIMD (scalar fallback)
+      run: cargo build --verbose --target wasm32-unknown-unknown
+    - name: Build with simd128
+      run: cargo build --verbose --target wasm32-unknown-unknown
+      env:
+        RUSTFLAGS: -Ctarget-feature=+simd128
+    - name: Install wasm-bindgen test runner
+      # Keep in sync with the wasm-bindgen version resolved in Cargo.lock.
+      env:
+        WASM_BINDGEN_VERSION: 0.2.130
+      run: cargo install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --locked
+    - name: Run tests without SIMD
+      run: cargo test --target wasm32-unknown-unknown --lib
+      env:
+        CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+    - name: Run tests with simd128
+      run: cargo test --target wasm32-unknown-unknown --lib
+      env:
+        CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+        RUSTFLAGS: -Ctarget-feature=+simd128
