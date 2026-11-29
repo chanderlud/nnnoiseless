@@ -76,14 +76,5 @@ predicates = "3.1.4"
 rustfft = { version = "6", features = ["wasm_simd"] }
 realfft = { version = "3.5", features = ["wasm_simd"] }
 
-[profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 1
-panic = "abort"
-
-[profile.release.package."*"]
-opt-level = 3
-
 [package.metadata.capi]
 header_name = "rnnoise"
