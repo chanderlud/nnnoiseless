@@ -57,6 +57,7 @@ pub const EBAND_5MS: [usize; 22] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 34, 40, 48, 60, 78, 100,
 ];
 type Complex = num_complex::Complex32;
+const DCT_SCALE: f32 = 0.30151135;
 
 /// Computes the correlation between two frequency-domain signals, and aggregates the correlation
 /// into bands.
@@ -135,7 +136,7 @@ pub(crate) fn dct(out: &mut [f32], x: &[f32]) {
         for j in 0..NB_BANDS {
             sum += x[j] * dct_table[j * NB_BANDS + i];
         }
-        out[i] = (sum as f64 * (2.0 / NB_BANDS as f64).sqrt()) as f32;
+        out[i] = sum * DCT_SCALE;
     }
 }
 
@@ -209,5 +210,60 @@ mod tests {
             .collect();
 
         compare(&output, &reference_output);
+    }
+
+    /// xorshift64*, so failures reproduce.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_f32(&mut self) -> f32 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            f32::from_bits(((x >> 40) & 0x007F_FFFF) as u32 | 0x3F80_0000) - 1.5
+        }
+    }
+
+    #[test]
+    fn dct_scale_is_the_f32_rounding_of_sqrt_2_over_nb_bands() {
+        // The constant replaces a per-call f64 sqrt that upstream computed; it must be the same
+        // value bit for bit or every feature would shift.
+        assert_eq!((2.0f64 / NB_BANDS as f64).sqrt() as f32, DCT_SCALE);
+    }
+
+    #[test]
+    fn dct_matches_an_f64_definition() {
+        let mut rng = Rng(0x5EED);
+        for _ in 0..200 {
+            let x: [f32; NB_BANDS] = std::array::from_fn(|_| rng.next_f32() * 8.0);
+            let mut out = [0.0f32; NB_BANDS];
+            dct(&mut out, &x);
+            for (i, &got) in out.iter().enumerate() {
+                let sum: f64 = (0..NB_BANDS)
+                    .map(|j| {
+                        x[j] as f64
+                            * (((j as f64 + 0.5) * i as f64 * std::f64::consts::PI
+                                / NB_BANDS as f64)
+                                .cos())
+                    })
+                    .sum();
+                let expected =
+                    sum * (2.0 / NB_BANDS as f64).sqrt() * if i == 0 { 0.5f64.sqrt() } else { 1.0 };
+                let expected = expected as f32;
+                let err = (got as f64 - expected as f64).abs();
+                assert!(
+                    err <= 2.0
+                        * NB_BANDS as f64
+                        * f32::EPSILON as f64
+                        * (1.0 + expected.abs() as f64),
+                    "dct[{}]: {} vs {}",
+                    i,
+                    got,
+                    expected
+                );
+            }
+        }
     }
 }

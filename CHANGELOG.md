@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `realfft` and `rustfft` directly, which lets wasm32 builds enable rustfft's `wasm_simd`.
 - `DenoiseFeatures` keeps its input history in a mirrored ring buffer instead of shifting
   the whole buffer on every frame.
+- The biquad filters compute in `f32` rather than `f64`.
+- The DCT normalisation constant is precomputed.
 
 ### Fixed
 - `cargo test --no-default-features` and `--features dasp` now build: the dasp-dependent test
