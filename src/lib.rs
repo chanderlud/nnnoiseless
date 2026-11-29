@@ -178,7 +178,8 @@ mod tests {
         assert!(diff / xx < 1e-4);
     }
 
-    #[test]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     fn compare_to_reference() {
         let reference_input = to_f32(include_bytes!("../test_data/testing.raw"));
         let reference_output = to_i16(include_bytes!("../test_data/reference_output.raw"));

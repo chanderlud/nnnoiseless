@@ -38,7 +38,7 @@ jobs:
 
   wasm:
     # The wasm32 SIMD kernel is compiled only with +simd128, so neither the native job nor a
-    # plain wasm build exercises it. Build both flavours and run the test suite in Node.
+    # plain wasm build exercises it. Build both flavours and run the library tests in wasm-bindgen-test-runner.
     runs-on: ubuntu-latest
 
     steps:
@@ -57,11 +57,11 @@ jobs:
         WASM_BINDGEN_VERSION: 0.2.130
       run: cargo install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --locked
     - name: Run tests without SIMD
-      run: cargo test --target wasm32-unknown-unknown --lib -- --node
+      run: cargo test --target wasm32-unknown-unknown --lib
       env:
         CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
     - name: Run tests with simd128
-      run: cargo test --target wasm32-unknown-unknown --lib -- --node
+      run: cargo test --target wasm32-unknown-unknown --lib
       env:
         CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
         RUSTFLAGS: -Ctarget-feature=+simd128
