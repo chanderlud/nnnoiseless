@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- SIMD kernels for the neural network's weight-matrix multiply-accumulate on x86_64: AVX and
+  AVX2+FMA, chosen at run time, with a scalar loop everywhere else that the compiler can
+  vectorise. On an AVX2 machine this roughly halves the time spent per frame; see the README.
 - A test suite for the weight-matrix multiply-accumulate at the heart of the dense and GRU
   layers, checked against an f64 reference on the built-in model's shapes, every SIMD tail
   length, and the i8 sign-extension edges, plus an ignored `kernel_timing_report` test that
@@ -19,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the whole buffer on every frame.
 - The biquad filters compute in `f32` rather than `f64`.
 - The DCT normalisation constant is precomputed.
+- `RnnState`'s GRU buffers are stack arrays rather than `Vec`s.
 
 ### Fixed
 - `SubMatrix::mul_add` with an `offset` at or past `stride` adds nothing instead of panicking.

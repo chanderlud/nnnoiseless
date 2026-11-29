@@ -85,6 +85,17 @@ python train/convert_rnnoise.py input_file.txt output_file.rnn
 This is a little involved, but at least it's documented now. See `train/README.md` for
 more information.
 
+## Performance and SIMD
+
+The neural network's weight-matrix multiply-accumulate is the hot loop, and on `x86_64` it
+has hand-written kernels, chosen at run time: AVX2+FMA where the CPU has both, otherwise
+AVX, otherwise a portable scalar loop. No build flags are needed and the binary still runs
+on older CPUs. Everywhere else the scalar loop is written so the compiler can vectorise it
+with the target's baseline instructions.
+
+All backends compute the same sums; they differ only in floating-point rounding, and every
+backend except the FMA one produces bit-identical results.
+
 [1]: https://github.com/xiph/rnnoise
 [`RnnModel::from_bytes`]: https://docs.rs/nnnoiseless/latest/nnnoiseless/struct.RnnModel.html#method.from_bytes
 [`RnnModel::from_static_bytes`]: https://docs.rs/nnnoiseless/latest/nnnoiseless/struct.RnnModel.html#method.from_static_bytes
