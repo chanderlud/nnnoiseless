@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   AVX2+FMA, chosen at run time, with a scalar loop everywhere else that the compiler can
   vectorise. On an AVX2 machine this roughly halves the time spent per frame; see the README.
 - A `simd128` kernel for wasm32, compiled in when the crate is built with
-  `-Ctarget-feature=+simd128`.
+  `-Ctarget-feature=+simd128`, and a NEON kernel for aarch64, which is always used there.
 - A test suite for the weight-matrix multiply-accumulate at the heart of the dense and GRU
   layers, checked against an f64 reference on the built-in model's shapes, every SIMD tail
   length, and the i8 sign-extension edges, plus an ignored `kernel_timing_report` test that
