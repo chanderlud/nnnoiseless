@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   vectorise. On an AVX2 machine this roughly halves the time spent per frame; see the README.
 - A `simd128` kernel for wasm32, compiled in when the crate is built with
   `-Ctarget-feature=+simd128`, and a NEON kernel for aarch64, which is always used there.
+- End-to-end benchmarks (`cargo bench`) for a frame and a one-second stream, plus a
+  features-only bench that isolates the FFT and pitch work from the network.
+- `examples/batch_denoise_wav.rs` denoises every WAV file in a directory, optionally with a
+  custom model.
 - A test suite for the weight-matrix multiply-accumulate at the heart of the dense and GRU
   layers, checked against an f64 reference on the built-in model's shapes, every SIMD tail
   length, and the i8 sign-extension edges, plus an ignored `kernel_timing_report` test that

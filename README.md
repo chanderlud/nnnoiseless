@@ -108,6 +108,16 @@ hand-written kernels:
 All backends compute the same sums; they differ only in floating-point rounding, and every
 backend except the FMA one produces bit-identical results.
 
+End-to-end benchmarks live in `benches/`:
+
+```sh
+cargo bench --bench native_nnnoiseless
+cargo test --release kernel_timing_report -- --ignored --nocapture   # per-kernel timings
+```
+
+The wasm bench is run with `wasm-bindgen-test-runner`; see the header of
+`benches/wasm_nnnoiseless.rs`.
+
 [1]: https://github.com/xiph/rnnoise
 [`RnnModel::from_bytes`]: https://docs.rs/nnnoiseless/latest/nnnoiseless/struct.RnnModel.html#method.from_bytes
 [`RnnModel::from_static_bytes`]: https://docs.rs/nnnoiseless/latest/nnnoiseless/struct.RnnModel.html#method.from_static_bytes
