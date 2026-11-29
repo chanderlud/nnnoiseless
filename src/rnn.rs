@@ -64,9 +64,9 @@ pub struct RnnModel {
 #[derive(Clone)]
 pub struct RnnState<'model> {
     model: Cow<'model, RnnModel>,
-    vad_gru_state: Vec<f32>,
-    noise_gru_state: Vec<f32>,
-    denoise_gru_state: Vec<f32>,
+    vad_gru_state: [f32; MAX_NEURONS],
+    noise_gru_state: [f32; MAX_NEURONS],
+    denoise_gru_state: [f32; MAX_NEURONS],
 }
 
 impl RnnModel {
@@ -329,14 +329,11 @@ impl GruLayer {
 
 impl<'model> RnnState<'model> {
     pub(crate) fn new(model: Cow<'model, RnnModel>) -> RnnState<'model> {
-        let vad_gru_state = vec![0.0f32; model.vad_gru.nb_neurons];
-        let noise_gru_state = vec![0.0f32; model.noise_gru.nb_neurons];
-        let denoise_gru_state = vec![0.0f32; model.denoise_gru.nb_neurons];
         RnnState {
             model,
-            vad_gru_state,
-            noise_gru_state,
-            denoise_gru_state,
+            vad_gru_state: [0.0; MAX_NEURONS],
+            noise_gru_state: [0.0; MAX_NEURONS],
+            denoise_gru_state: [0.0; MAX_NEURONS],
         }
     }
 
@@ -347,9 +344,9 @@ impl<'model> RnnState<'model> {
         let mut denoise_buf = [0.0; MAX_NEURONS * 3];
         let model = &self.model;
 
-        let vad_gru_state = &mut self.vad_gru_state[..];
-        let noise_gru_state = &mut self.noise_gru_state[..];
-        let denoise_gru_state = &mut self.denoise_gru_state[..];
+        let vad_gru_state = &mut self.vad_gru_state[..model.vad_gru.nb_neurons];
+        let noise_gru_state = &mut self.noise_gru_state[..model.noise_gru.nb_neurons];
+        let denoise_gru_state = &mut self.denoise_gru_state[..model.denoise_gru.nb_neurons];
         model
             .input_dense
             .compute(&mut buf[0..model.input_dense.nb_neurons], input);
@@ -393,476 +390,732 @@ fn copy_i8(dst: &mut [f32], src: &[i8]) {
     }
 }
 
-pub struct SubMatrix<'a> {
-    pub data: &'a [i8],
-    pub stride: usize,
-    pub offset: usize,
+/// A column slice of a row-major `i8` weight matrix.
+///
+/// The matrix has `data.len() / stride` rows (one per input) and `stride` columns (one per
+/// neuron of the owning layer, spanning all three gates for GRUs). `offset` selects the first
+/// column, so a `SubMatrix` covers the `stride - offset` columns from `offset` onwards: for a
+/// GRU gate that is one third of the layer's columns.
+///
+/// [`SubMatrix::mul_add`] accumulates `output[j] += sum_i data[i * stride + offset + j] * input[i]`.
+#[derive(Clone, Copy)]
+struct SubMatrix<'a> {
+    data: &'a [i8],
+    stride: usize,
+    offset: usize,
 }
 
 impl<'a> SubMatrix<'a> {
-    pub fn mul_add(&self, output: &mut [f32], input: &[f32]) {
-        #[cfg(target_arch = "wasm32")]
-        unsafe {
-            self.mul_add_wasm(output, input);
-            return;
-        }
+    /// The number of rows, i.e. the number of inputs the matrix multiplies.
+    fn rows(&self) -> usize {
+        self.data.len() / self.stride
+    }
+
+    /// Adds `matrix * input` to `output`.
+    ///
+    /// Inputs beyond the matrix's row count and outputs at or past column `stride` are left
+    /// alone, so callers may pass buffers larger than the matrix covers.
+    ///
+    /// The backend is chosen at run time on x86_64 and at compile time on wasm32 (the `simd128`
+    /// target feature); everywhere else a portable scalar loop is used. Backends differ only in
+    /// floating-point rounding: the fused-multiply-add backend rounds each product-add once
+    /// instead of twice, so its results stay within a few ulps of the scalar loop.
+    #[inline]
+    fn mul_add(&self, output: &mut [f32], input: &[f32]) {
+        let input_len = input.len().min(self.rows());
+        let output_len = output.len().min(self.stride.saturating_sub(self.offset));
+        let input = &input[..input_len];
+        let output = &mut output[..output_len];
 
         #[cfg(target_arch = "x86_64")]
         {
-            if std::is_x86_feature_detected!("avx2") {
+            // `is_x86_feature_detected!` caches its result after the first call.
+            // SAFETY: each kernel is only called on CPUs reporting the features it enables.
+            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
                 unsafe {
-                    self.mul_add_avx2(output, input);
+                    return self.mul_add_avx2_fma(output, input);
                 }
-                return;
             }
             if std::is_x86_feature_detected!("avx") {
                 unsafe {
-                    self.mul_add_avx(output, input);
+                    return self.mul_add_avx(output, input);
                 }
-                return;
             }
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
-            self.mul_add_scalar(output, input);
+            // SAFETY: the `simd128` target feature is enabled for the whole crate.
+            unsafe {
+                return self.mul_add_wasm(output, input);
+            }
+        }
+
+        self.mul_add_scalar(output, input)
+    }
+
+    /// The portable fallback.
+    fn mul_add_scalar(&self, output: &mut [f32], input: &[f32]) {
+        self.mul_add_scalar_from(output, input, 0);
+    }
+
+    /// Scalar loop over the output columns from `start` onwards.
+    ///
+    /// The SIMD kernels use this for their trailing columns, which is why the bound handling
+    /// lives here exactly once.
+    ///
+    /// Accumulation runs row by row over contiguous columns so the compiler can vectorise
+    /// it on every target (SSE2 on baseline x86_64, NEON on aarch64). Each column is still
+    /// summed from zero and added to its bias at the end, in the same order as the SIMD
+    /// kernels, so all non-FMA backends produce identical bits.
+    fn mul_add_scalar_from(&self, output: &mut [f32], input: &[f32], start: usize) {
+        let n = output.len() - start;
+        let mut acc = [0.0f32; 3 * MAX_NEURONS];
+        let acc = &mut acc[..n];
+        for (row, &x) in input.iter().enumerate() {
+            let weights = &self.data[row * self.stride + self.offset + start..][..n];
+            for (a, &w) in acc.iter_mut().zip(weights) {
+                *a += w as f32 * x;
+            }
+        }
+        for (out, a) in output[start..].iter_mut().zip(acc) {
+            *out += *a;
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn mul_add_scalar(&self, output: &mut [f32], input: &[f32]) {
-        let rows = self.data.len() / self.stride;
-        let input = &input[..input.len().min(rows)];
-        let base = self.offset;
-        let output_len = output.len().min(self.stride.saturating_sub(base));
-        for (neuron_idx, out) in output.iter_mut().take(output_len).enumerate() {
-            let mut acc = 0.0f32;
-            let mut in_idx = 0usize;
-            while in_idx + 4 <= input.len() {
-                let w0 = self.data[in_idx * self.stride + base + neuron_idx] as f32;
-                let w1 = self.data[(in_idx + 1) * self.stride + base + neuron_idx] as f32;
-                let w2 = self.data[(in_idx + 2) * self.stride + base + neuron_idx] as f32;
-                let w3 = self.data[(in_idx + 3) * self.stride + base + neuron_idx] as f32;
-                acc += w0 * input[in_idx]
-                    + w1 * input[in_idx + 1]
-                    + w2 * input[in_idx + 2]
-                    + w3 * input[in_idx + 3];
-                in_idx += 4;
-            }
-            while in_idx < input.len() {
-                acc += self.data[in_idx * self.stride + base + neuron_idx] as f32 * input[in_idx];
-                in_idx += 1;
-            }
-            *out += acc;
-        }
-    }
-
+    /// AVX kernel: 16 columns at a time as two 8-wide accumulators.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx")]
-    pub unsafe fn mul_add_avx(&self, output: &mut [f32], input: &[f32]) {
+    unsafe fn mul_add_avx(&self, output: &mut [f32], input: &[f32]) {
         use core::arch::x86_64::*;
 
-        let rows = self.data.len() / self.stride;
-        let input = &input[..input.len().min(rows)];
         let base = self.offset;
-        let output_len = output.len().min(self.stride.saturating_sub(base));
-        let mut neuron_idx = 0usize;
-        let chunk = 16usize;
-        let data_ptr = self.data.as_ptr();
+        let stride = self.stride;
+        let data = self.data.as_ptr();
+        const CHUNK: usize = 16;
+        let mut col = 0;
 
-        while neuron_idx + chunk <= output_len {
+        while col + CHUNK <= output.len() {
             let mut acc0 = _mm256_setzero_ps();
             let mut acc1 = _mm256_setzero_ps();
 
-            for (in_idx, &x) in input.iter().enumerate() {
-                let row_start = in_idx * self.stride + base + neuron_idx;
-                let w_i8 = unsafe { _mm_loadu_si128(data_ptr.add(row_start) as *const __m128i) };
-
-                let w_i8_hi = _mm_srli_si128(w_i8, 8);
-
-                let w_i16_lo = _mm_srai_epi16(_mm_unpacklo_epi8(w_i8, w_i8), 8);
-                let w_i32_lo0 = _mm_srai_epi32(_mm_unpacklo_epi16(w_i16_lo, w_i16_lo), 16);
-                let w_i32_lo1 = _mm_srai_epi32(_mm_unpackhi_epi16(w_i16_lo, w_i16_lo), 16);
-
-                let w_i16_hi = _mm_srai_epi16(_mm_unpacklo_epi8(w_i8_hi, w_i8_hi), 8);
-                let w_i32_hi0 = _mm_srai_epi32(_mm_unpacklo_epi16(w_i16_hi, w_i16_hi), 16);
-                let w_i32_hi1 = _mm_srai_epi32(_mm_unpackhi_epi16(w_i16_hi, w_i16_hi), 16);
-
-                let w_lo = _mm256_insertf128_ps(
-                    _mm256_castps128_ps256(_mm_cvtepi32_ps(w_i32_lo0)),
-                    _mm_cvtepi32_ps(w_i32_lo1),
-                    1,
-                );
-                let w_hi = _mm256_insertf128_ps(
-                    _mm256_castps128_ps256(_mm_cvtepi32_ps(w_i32_hi0)),
-                    _mm_cvtepi32_ps(w_i32_hi1),
-                    1,
-                );
-
-                let x8 = _mm256_set1_ps(x);
-                acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(w_lo, x8));
-                acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(w_hi, x8));
+            for (row, &x) in input.iter().enumerate() {
+                // SAFETY: `base + col + CHUNK <= stride` and `row < rows`, so this reads 16
+                // bytes inside `self.data`.
+                let w = _mm_loadu_si128(data.add(row * stride + base + col) as *const __m128i);
+                let x = _mm256_set1_ps(x);
+                acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(widen_i8x8_avx(w), x));
+                acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(widen_i8x8_avx(_mm_srli_si128(w, 8)), x));
             }
 
-            let out_ptr = unsafe { output.as_mut_ptr().add(neuron_idx) };
-            let out0 = unsafe { _mm256_loadu_ps(out_ptr) };
-            let out1 = unsafe { _mm256_loadu_ps(out_ptr.add(8)) };
-            unsafe {
-                _mm256_storeu_ps(out_ptr, _mm256_add_ps(out0, acc0));
-                _mm256_storeu_ps(out_ptr.add(8), _mm256_add_ps(out1, acc1));
-            }
-
-            neuron_idx += chunk;
+            // SAFETY: `col + CHUNK <= output.len()`, so these address 16 f32 inside `output`.
+            let out = output[col..].as_mut_ptr();
+            _mm256_storeu_ps(out, _mm256_add_ps(_mm256_loadu_ps(out), acc0));
+            _mm256_storeu_ps(out.add(8), _mm256_add_ps(_mm256_loadu_ps(out.add(8)), acc1));
+            col += CHUNK;
         }
 
-        if neuron_idx < output_len {
-            for (local_idx, out) in output[neuron_idx..output_len].iter_mut().enumerate() {
-                let mut acc = 0.0f32;
-                let idx = base + neuron_idx + local_idx;
-                for (in_idx, &x) in input.iter().enumerate() {
-                    acc += self.data[in_idx * self.stride + idx] as f32 * x;
-                }
-                *out += acc;
-            }
-        }
+        self.mul_add_scalar_from(output, input, col)
     }
 
+    /// AVX2 + FMA kernel: 16 columns at a time, sign-extending with `vpmovsxbd` and
+    /// accumulating with fused multiply-adds.
+    ///
+    /// AVX2 without FMA does not occur on shipping CPUs; such a machine falls through to the
+    /// AVX kernel, which is correct and nearly as fast.
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2")]
-    pub unsafe fn mul_add_avx2(&self, output: &mut [f32], input: &[f32]) {
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn mul_add_avx2_fma(&self, output: &mut [f32], input: &[f32]) {
         use core::arch::x86_64::*;
 
-        let rows = self.data.len() / self.stride;
-        let input = &input[..input.len().min(rows)];
         let base = self.offset;
-        let output_len = output.len().min(self.stride.saturating_sub(base));
-        let mut neuron_idx = 0usize;
-        let chunk = 32usize;
-        let data_ptr = self.data.as_ptr();
+        let stride = self.stride;
+        let data = self.data.as_ptr();
+        const CHUNK: usize = 16;
+        let mut col = 0;
 
-        while neuron_idx + chunk <= output_len {
+        while col + CHUNK <= output.len() {
             let mut acc0 = _mm256_setzero_ps();
             let mut acc1 = _mm256_setzero_ps();
-            let mut acc2 = _mm256_setzero_ps();
-            let mut acc3 = _mm256_setzero_ps();
 
-            for (in_idx, &x) in input.iter().enumerate() {
-                let row_start = in_idx * self.stride + base + neuron_idx;
-                let w_i8 = unsafe { _mm256_loadu_si256(data_ptr.add(row_start) as *const __m256i) };
-                let w_lo = _mm256_castsi256_si128(w_i8);
-                let w_hi = _mm256_extracti128_si256(w_i8, 1);
-
-                let w_i32_0 = _mm256_cvtepi8_epi32(w_lo);
-                let w_i32_1 = _mm256_cvtepi8_epi32(_mm_srli_si128(w_lo, 8));
-                let w_i32_2 = _mm256_cvtepi8_epi32(w_hi);
-                let w_i32_3 = _mm256_cvtepi8_epi32(_mm_srli_si128(w_hi, 8));
-
-                let w0 = _mm256_cvtepi32_ps(w_i32_0);
-                let w1 = _mm256_cvtepi32_ps(w_i32_1);
-                let w2 = _mm256_cvtepi32_ps(w_i32_2);
-                let w3 = _mm256_cvtepi32_ps(w_i32_3);
-                let x8 = _mm256_set1_ps(x);
-
-                acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(w0, x8));
-                acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(w1, x8));
-                acc2 = _mm256_add_ps(acc2, _mm256_mul_ps(w2, x8));
-                acc3 = _mm256_add_ps(acc3, _mm256_mul_ps(w3, x8));
+            for (row, &x) in input.iter().enumerate() {
+                // SAFETY: `base + col + CHUNK <= stride` and `row < rows`, so this reads 16
+                // bytes inside `self.data`.
+                let w = _mm_loadu_si128(data.add(row * stride + base + col) as *const __m128i);
+                let x = _mm256_set1_ps(x);
+                acc0 = _mm256_fmadd_ps(widen_i8x8_avx2(w), x, acc0);
+                acc1 = _mm256_fmadd_ps(widen_i8x8_avx2(_mm_srli_si128(w, 8)), x, acc1);
             }
 
-            let out_ptr = unsafe { output.as_mut_ptr().add(neuron_idx) };
-            let out0 = unsafe { _mm256_loadu_ps(out_ptr) };
-            let out1 = unsafe { _mm256_loadu_ps(out_ptr.add(8)) };
-            let out2 = unsafe { _mm256_loadu_ps(out_ptr.add(16)) };
-            let out3 = unsafe { _mm256_loadu_ps(out_ptr.add(24)) };
-            unsafe {
-                _mm256_storeu_ps(out_ptr, _mm256_add_ps(out0, acc0));
-                _mm256_storeu_ps(out_ptr.add(8), _mm256_add_ps(out1, acc1));
-                _mm256_storeu_ps(out_ptr.add(16), _mm256_add_ps(out2, acc2));
-                _mm256_storeu_ps(out_ptr.add(24), _mm256_add_ps(out3, acc3));
-            }
-
-            neuron_idx += chunk;
+            // SAFETY: `col + CHUNK <= output.len()`, so these address 16 f32 inside `output`.
+            let out = output[col..].as_mut_ptr();
+            _mm256_storeu_ps(out, _mm256_add_ps(_mm256_loadu_ps(out), acc0));
+            _mm256_storeu_ps(out.add(8), _mm256_add_ps(_mm256_loadu_ps(out.add(8)), acc1));
+            col += CHUNK;
         }
 
-        if neuron_idx < output_len {
-            for (local_idx, out) in output[neuron_idx..output_len].iter_mut().enumerate() {
-                let mut acc = 0.0f32;
-                let idx = base + neuron_idx + local_idx;
-                for (in_idx, &x) in input.iter().enumerate() {
-                    acc += self.data[in_idx * self.stride + idx] as f32 * x;
-                }
-                *out += acc;
-            }
-        }
+        self.mul_add_scalar_from(output, input, col)
     }
 
-    #[cfg(target_arch = "wasm32")]
+    /// wasm32 SIMD kernel: 16 columns at a time as four 4-wide accumulators.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     #[target_feature(enable = "simd128")]
     unsafe fn mul_add_wasm(&self, output: &mut [f32], input: &[f32]) {
-        use core::arch::wasm32::{
-            f32x4_add, f32x4_convert_i32x4, f32x4_mul, f32x4_splat, i16x8_extend_high_i8x16,
-            i16x8_extend_low_i8x16, i32x4_extend_high_i16x8, i32x4_extend_low_i16x8, v128_load,
-            v128_store,
-        };
+        use core::arch::wasm32::*;
 
-        let rows = self.data.len() / self.stride;
-        let input = &input[..input.len().min(rows)];
         let base = self.offset;
-        let output_len = output.len().min(self.stride.saturating_sub(base));
-        let mut neuron_idx = 0usize;
-        let chunk = 16usize;
-        let data_ptr = self.data.as_ptr();
+        let stride = self.stride;
+        let data = self.data.as_ptr();
+        const CHUNK: usize = 16;
+        let mut col = 0;
 
-        while neuron_idx + chunk <= output_len {
+        while col + CHUNK <= output.len() {
             let mut acc0 = f32x4_splat(0.0);
             let mut acc1 = f32x4_splat(0.0);
             let mut acc2 = f32x4_splat(0.0);
             let mut acc3 = f32x4_splat(0.0);
 
-            for (in_idx, &x) in input.iter().enumerate() {
-                let row_start = in_idx * self.stride + base + neuron_idx;
-                let w_i8 = v128_load(data_ptr.add(row_start) as *const _);
-                let w_i16_lo = i16x8_extend_low_i8x16(w_i8);
-                let w_i16_hi = i16x8_extend_high_i8x16(w_i8);
-                let w0 = f32x4_convert_i32x4(i32x4_extend_low_i16x8(w_i16_lo));
-                let w1 = f32x4_convert_i32x4(i32x4_extend_high_i16x8(w_i16_lo));
-                let w2 = f32x4_convert_i32x4(i32x4_extend_low_i16x8(w_i16_hi));
-                let w3 = f32x4_convert_i32x4(i32x4_extend_high_i16x8(w_i16_hi));
-                let x4 = f32x4_splat(x);
-                acc0 = f32x4_add(acc0, f32x4_mul(w0, x4));
-                acc1 = f32x4_add(acc1, f32x4_mul(w1, x4));
-                acc2 = f32x4_add(acc2, f32x4_mul(w2, x4));
-                acc3 = f32x4_add(acc3, f32x4_mul(w3, x4));
+            for (row, &x) in input.iter().enumerate() {
+                // SAFETY: `base + col + CHUNK <= stride` and `row < rows`, so this reads 16
+                // bytes inside `self.data`.
+                let w = v128_load(data.add(row * stride + base + col) as *const _);
+                let w_lo = i16x8_extend_low_i8x16(w);
+                let w_hi = i16x8_extend_high_i8x16(w);
+                let x = f32x4_splat(x);
+                acc0 = f32x4_add(
+                    acc0,
+                    f32x4_mul(f32x4_convert_i32x4(i32x4_extend_low_i16x8(w_lo)), x),
+                );
+                acc1 = f32x4_add(
+                    acc1,
+                    f32x4_mul(f32x4_convert_i32x4(i32x4_extend_high_i16x8(w_lo)), x),
+                );
+                acc2 = f32x4_add(
+                    acc2,
+                    f32x4_mul(f32x4_convert_i32x4(i32x4_extend_low_i16x8(w_hi)), x),
+                );
+                acc3 = f32x4_add(
+                    acc3,
+                    f32x4_mul(f32x4_convert_i32x4(i32x4_extend_high_i16x8(w_hi)), x),
+                );
             }
 
-            let out_ptr = output.as_mut_ptr().add(neuron_idx);
-            let out0 = v128_load(out_ptr as *const _);
-            let out1 = v128_load(out_ptr.add(4) as *const _);
-            let out2 = v128_load(out_ptr.add(8) as *const _);
-            let out3 = v128_load(out_ptr.add(12) as *const _);
-            v128_store(out_ptr as *mut _, f32x4_add(out0, acc0));
-            v128_store(out_ptr.add(4) as *mut _, f32x4_add(out1, acc1));
-            v128_store(out_ptr.add(8) as *mut _, f32x4_add(out2, acc2));
-            v128_store(out_ptr.add(12) as *mut _, f32x4_add(out3, acc3));
-
-            neuron_idx += chunk;
-        }
-
-        if neuron_idx < output_len {
-            for (local_idx, out) in output[neuron_idx..output_len].iter_mut().enumerate() {
-                let mut acc = 0.0f32;
-                let idx = base + neuron_idx + local_idx;
-                for (in_idx, &x) in input.iter().enumerate() {
-                    acc += self.data[in_idx * self.stride + idx] as f32 * x;
-                }
-                *out += acc;
+            // SAFETY: `col + CHUNK <= output.len()`, so these address 16 f32 inside `output`.
+            let out = output[col..].as_mut_ptr();
+            for (k, acc) in [acc0, acc1, acc2, acc3].iter().copied().enumerate() {
+                v128_store(
+                    out.add(4 * k) as *mut _,
+                    f32x4_add(v128_load(out.add(4 * k) as *const _), acc),
+                );
             }
+            col += CHUNK;
         }
+
+        self.mul_add_scalar_from(output, input, col)
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::{__m128i, __m256};
+
+/// Sign-extend the low 8 bytes of `w` into eight f32 lanes, using only AVX.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+#[inline]
+unsafe fn widen_i8x8_avx(w: __m128i) -> __m256 {
+    use core::arch::x86_64::*;
+    let i16 = _mm_srai_epi16(_mm_unpacklo_epi8(w, w), 8);
+    let i32_lo = _mm_srai_epi32(_mm_unpacklo_epi16(i16, i16), 16);
+    let i32_hi = _mm_srai_epi32(_mm_unpackhi_epi16(i16, i16), 16);
+    _mm256_insertf128_ps(
+        _mm256_castps128_ps256(_mm_cvtepi32_ps(i32_lo)),
+        _mm_cvtepi32_ps(i32_hi),
+        1,
+    )
+}
+
+/// Sign-extend the low 8 bytes of `w` into eight f32 lanes, using `vpmovsxbd`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn widen_i8x8_avx2(w: __m128i) -> __m256 {
+    use core::arch::x86_64::*;
+    _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::SubMatrix;
+    use super::*;
 
-    fn reference_mul_add(data: &[i8], stride: usize, offset: usize, output: &mut [f32], input: &[f32]) {
-        let rows = data.len() / stride;
-        let input_len = input.len().min(rows);
-        let output_len = output.len().min(stride.saturating_sub(offset));
-        for neuron_idx in 0..output_len {
-            let mut acc = 0.0f32;
-            for in_idx in 0..input_len {
-                acc += data[in_idx * stride + offset + neuron_idx] as f32 * input[in_idx];
+    /// Declares a test that runs under `cargo test` natively and under wasm-bindgen-test
+    /// on wasm32.
+    macro_rules! test_on_all_targets {
+        ($(#[$meta:meta])* fn $name:ident() $body:block) => {
+            #[cfg_attr(not(target_arch = "wasm32"), test)]
+            #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+            $(#[$meta])*
+            fn $name() $body
+        };
+    }
+
+    /// Every `SubMatrix` shape the built-in model produces, as `(rows, stride, offset, columns)`.
+    /// GRUs call `mul_add` three times with offsets `0`, `n`, `2n`; one gate is listed per layer.
+    const MODEL_SHAPES: [(&str, usize, usize, usize, usize); 6] = [
+        ("input_dense", 42, 24, 0, 24),
+        ("vad_gru/reset", 24, 72, 24, 24),
+        ("noise_gru/reset", 90, 144, 48, 48),
+        ("denoise_gru/output", 114, 288, 192, 96),
+        ("denoise_output", 96, 22, 0, 22),
+        ("vad_output", 24, 1, 0, 1),
+    ];
+
+    /// xorshift64*: seeded, so failures reproduce exactly.
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Rng {
+            Rng(seed | 1)
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
+        }
+
+        /// A full-mantissa f32 uniform in `[-mag, mag)`.
+        fn next_f32(&mut self, mag: f32) -> f32 {
+            let m = f32::from_bits((self.next_u32() & 0x007F_FFFF) | 0x3F80_0000);
+            (m - 1.5) * 2.0 * mag
+        }
+
+        fn next_i8(&mut self) -> i8 {
+            (self.next_u32() >> 24) as i8
+        }
+    }
+
+    /// One `mul_add` problem: a weight matrix, starting output values (the biases), and an
+    /// input vector of a chosen length.
+    #[derive(Clone)]
+    struct Case {
+        name: String,
+        data: Vec<i8>,
+        stride: usize,
+        offset: usize,
+        initial: Vec<f32>,
+        input: Vec<f32>,
+    }
+
+    impl Case {
+        fn with_input_len(
+            name: &str,
+            rows: usize,
+            stride: usize,
+            offset: usize,
+            columns: usize,
+            input_len: usize,
+            seed: u64,
+        ) -> Case {
+            let mut rng = Rng::new(seed);
+            let initial: Vec<f32> = (0..columns.min(stride.saturating_sub(offset)))
+                .map(|_| rng.next_f32(16.0))
+                .collect();
+            Case {
+                name: name.to_owned(),
+                // A trailing partial row, which must be ignored like upstream's chunks_exact did.
+                data: (0..rows * stride + stride / 2)
+                    .map(|_| rng.next_i8())
+                    .collect(),
+                stride,
+                offset,
+                initial,
+                input: (0..input_len).map(|_| rng.next_f32(2.0)).collect(),
             }
-            output[neuron_idx] += acc;
+        }
+
+        fn new(
+            name: &str,
+            rows: usize,
+            stride: usize,
+            offset: usize,
+            columns: usize,
+            extra_inputs: usize,
+            seed: u64,
+        ) -> Case {
+            Self::with_input_len(
+                name,
+                rows,
+                stride,
+                offset,
+                columns,
+                rows + extra_inputs,
+                seed,
+            )
+        }
+
+        /// Same shape as `base` but every weight is `w`: exercises the sign-extension edges.
+        fn with_uniform_weights(base: &Case, w: i8) -> Case {
+            let mut c = base.clone();
+            c.name = format!("{} weights={}", base.name, w);
+            c.data.iter_mut().for_each(|x| *x = w);
+            c
+        }
+
+        fn rows(&self) -> usize {
+            self.data.len() / self.stride
+        }
+
+        fn columns(&self) -> usize {
+            self.initial.len()
+        }
+
+        fn matrix(&self) -> SubMatrix<'_> {
+            SubMatrix {
+                data: &self.data,
+                stride: self.stride,
+                offset: self.offset,
+            }
+        }
+
+        /// Slices clipped exactly as `mul_add` clips them, for calling kernels directly.
+        fn clipped(&self) -> (Vec<f32>, &[f32]) {
+            (
+                self.initial.clone(),
+                &self.input[..self.input.len().min(self.rows())],
+            )
+        }
+
+        /// The full output buffer with NaN sentinels past the matrix's columns.
+        fn padded(&self) -> Vec<f32> {
+            let mut out = self.initial.clone();
+            out.extend([f32::NAN; 3]);
+            out
+        }
+
+        /// Goes through the run-time dispatch with the unclipped buffers.
+        fn run_dispatch(&self) -> Vec<f32> {
+            let mut out = self.padded();
+            self.matrix().mul_add(&mut out, &self.input);
+            out
+        }
+
+        fn run_scalar(&self) -> Vec<f32> {
+            let (mut out, input) = self.clipped();
+            self.matrix().mul_add_scalar(&mut out, input);
+            out
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        fn run_avx(&self) -> Vec<f32> {
+            let (mut out, input) = self.clipped();
+            unsafe { self.matrix().mul_add_avx(&mut out, input) };
+            out
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        fn run_avx2_fma(&self) -> Vec<f32> {
+            let (mut out, input) = self.clipped();
+            unsafe { self.matrix().mul_add_avx2_fma(&mut out, input) };
+            out
+        }
+
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        fn run_wasm(&self) -> Vec<f32> {
+            let (mut out, input) = self.clipped();
+            unsafe { self.matrix().mul_add_wasm(&mut out, input) };
+            out
         }
     }
 
-    fn assert_equal(actual: &[f32], expected: &[f32]) {
-        assert_eq!(actual, expected);
+    /// Model shapes plus awkward ones: every SIMD tail length, the last column, offsets past
+    /// the stride, and inputs shorter or longer than the row count.
+    fn cases() -> Vec<Case> {
+        let mut cases = Vec::new();
+        for (i, &(name, rows, stride, offset, columns)) in MODEL_SHAPES.iter().enumerate() {
+            // Five extra inputs must be ignored.
+            cases.push(Case::new(
+                name,
+                rows,
+                stride,
+                offset,
+                columns,
+                5,
+                0x1000 + i as u64,
+            ));
+        }
+        // Every tail length 0..=48 for the 16-wide kernels, with an unaligned stride and offset.
+        for columns in 0..=48 {
+            cases.push(Case::new(
+                "tail",
+                37,
+                50,
+                2,
+                columns,
+                0,
+                0x2000 + columns as u64,
+            ));
+        }
+        cases.push(Case::new("last_column", 9, 8, 7, 8, 0, 0x3000));
+        cases.push(Case::new("offset_past_stride", 9, 8, 9, 4, 0, 0x3001));
+        cases.push(Case::with_input_len(
+            "short_input",
+            20,
+            24,
+            0,
+            24,
+            13,
+            0x3002,
+        ));
+        cases.push(Case::with_input_len(
+            "empty_input",
+            20,
+            24,
+            0,
+            24,
+            0,
+            0x3003,
+        ));
+        cases.push(Case::new("no_columns", 20, 24, 0, 0, 0, 0x3004));
+        // Sign-extension edges over a shape that hits the SIMD path and its tail.
+        let base = Case::new("weights", 40, 24, 0, 24, 0, 0x4000);
+        for w in [i8::MIN, -1, 0, 1, i8::MAX] {
+            cases.push(Case::with_uniform_weights(&base, w));
+        }
+        cases
     }
 
-    fn make_data(rows: usize, stride: usize) -> Vec<i8> {
-        (0..(rows * stride))
-            .map(|i| (((i * 13 + 7) % 127) as i16 - 63) as i8)
-            .collect()
+    /// f64 reference and a per-element rounding bound, independent of f32 accumulation order.
+    fn reference(case: &Case) -> (Vec<f32>, Vec<f32>) {
+        let n = case.rows().min(case.input.len());
+        let mut expected = Vec::with_capacity(case.columns());
+        let mut bound = Vec::with_capacity(case.columns());
+        for j in 0..case.columns() {
+            let mut acc = 0.0f64;
+            let mut magnitude = case.initial[j] as f64;
+            for i in 0..n {
+                let term = case.data[i * case.stride + case.offset + j] as f32 as f64
+                    * case.input[i] as f64;
+                acc += term;
+                magnitude += term.abs();
+            }
+            expected.push((case.initial[j] as f64 + acc) as f32);
+            // Each f32 rounding costs at most eps/2 relative to the running magnitude; allow
+            // one per product-add plus two, then double the budget so only real defects fail.
+            bound.push(((n + 2) as f64 * f32::EPSILON as f64 * magnitude.abs() * 2.0) as f32);
+        }
+        (expected, bound)
     }
 
-    fn run_mul_add_matches_reference_case() {
-        let rows = 5;
-        let stride = 21;
-        let offset = 2;
-        let data = make_data(rows, stride);
-        let input = vec![0.25, -1.0, 3.0, -0.75, 2.5, 11.0];
-        let mut actual = vec![1.0f32; 19];
-        let mut expected = actual.clone();
-        let matrix = SubMatrix {
-            data: &data,
-            stride,
-            offset,
-        };
-
-        reference_mul_add(&data, stride, offset, &mut expected, &input);
-        matrix.mul_add(&mut actual, &input);
-        assert_equal(&actual, &expected);
+    fn assert_values_match(backend: &str, case: &Case, actual: &[f32]) {
+        let (expected, bound) = reference(case);
+        assert!(
+            actual.len() >= case.columns(),
+            "{backend}/{}: got {} outputs, need at least {}",
+            case.name,
+            actual.len(),
+            case.columns()
+        );
+        for j in 0..case.columns() {
+            let err = (actual[j] as f64 - expected[j] as f64).abs();
+            assert!(
+                err <= bound[j] as f64,
+                "{backend}/{}: output[{}] is {} but reference is {} (error {} exceeds bound {})",
+                case.name,
+                j,
+                actual[j],
+                expected[j],
+                err,
+                bound[j]
+            );
+        }
     }
 
-    fn run_mul_add_respects_output_bounds_case() {
-        let rows = 4;
-        let stride = 10;
-        let offset = 9;
-        let data = make_data(rows, stride);
-        let input = vec![1.5, -2.0, 0.5, 3.0];
-        let mut actual = vec![5.0f32, 6.0, 7.0, 8.0];
-        let mut expected = actual.clone();
-        let matrix = SubMatrix {
-            data: &data,
-            stride,
-            offset,
-        };
-
-        reference_mul_add(&data, stride, offset, &mut expected, &input);
-        matrix.mul_add(&mut actual, &input);
-        assert_equal(&actual, &expected);
+    test_on_all_targets! {
+        /// The scalar path on every case; this is also the only path on targets without a kernel.
+        fn scalar_matches_reference() {
+            for case in cases() {
+                assert_values_match("scalar", &case, &case.run_scalar());
+            }
+        }
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), target_arch = "x86_64"))]
-    unsafe fn run_mul_add_avx_matches_reference_case() {
-        let rows = 5;
-        let stride = 21;
-        let offset = 2;
-        let data = make_data(rows, stride);
-        let input = vec![0.25, -1.0, 3.0, -0.75, 2.5, 11.0];
-        let mut actual = vec![1.0f32; 19];
-        let mut expected = actual.clone();
-        let matrix = SubMatrix {
-            data: &data,
-            stride,
-            offset,
-        };
-
-        reference_mul_add(&data, stride, offset, &mut expected, &input);
-        matrix.mul_add_avx(&mut actual, &input);
-        assert_equal(&actual, &expected);
+    test_on_all_targets! {
+        /// The public entry point must clip inputs and outputs exactly like the reference does
+        /// and never write past the matrix's columns.
+        fn dispatch_matches_reference_and_respects_bounds() {
+            for case in cases() {
+                let out = case.run_dispatch();
+                assert_values_match("dispatch", &case, &out);
+                let columns = case.columns();
+                for (k, x) in out[columns..].iter().enumerate() {
+                    assert!(
+                        x.is_nan(),
+                        "dispatch/{}: wrote into padding[{k}] ({x}) past column {columns}",
+                        case.name
+                    );
+                }
+            }
+        }
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), target_arch = "x86_64"))]
-    unsafe fn run_mul_add_avx2_matches_reference_case() {
-        let rows = 5;
-        let stride = 21;
-        let offset = 2;
-        let data = make_data(rows, stride);
-        let input = vec![0.25, -1.0, 3.0, -0.75, 2.5, 11.0];
-        let mut actual = vec![1.0f32; 19];
-        let mut expected = actual.clone();
-        let matrix = SubMatrix {
-            data: &data,
-            stride,
-            offset,
-        };
-
-        reference_mul_add(&data, stride, offset, &mut expected, &input);
-        matrix.mul_add_avx2(&mut actual, &input);
-        assert_equal(&actual, &expected);
+    test_on_all_targets! {
+        /// Inputs beyond the matrix's rows must not influence the result.
+        fn extra_inputs_are_ignored() {
+            for (i, &(name, rows, stride, offset, columns)) in MODEL_SHAPES.iter().enumerate() {
+                let base = Case::new(name, rows, stride, offset, columns, 0, 0x5000 + i as u64);
+                let mut extra = Case::new(name, rows, stride, offset, columns, 9, 0x5000 + i as u64);
+                // Same weights, biases and first `rows` inputs; then garbage.
+                extra.input[rows..].iter_mut().for_each(|x| *x = f32::from_bits(0x7F7F_FFFF));
+                let (base, extra) = (base.run_dispatch(), extra.run_dispatch());
+                // The padding is NaN sentinels, which never compare equal; compare the columns.
+                assert_eq!(base[..columns], extra[..columns], "{name}");
+            }
+        }
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), target_arch = "x86_64"))]
-    unsafe fn run_mul_add_avx_respects_output_bounds_case() {
-        let rows = 4;
-        let stride = 10;
-        let offset = 9;
-        let data = make_data(rows, stride);
-        let input = vec![1.5, -2.0, 0.5, 3.0];
-        let mut actual = vec![5.0f32, 6.0, 7.0, 8.0];
-        let mut expected = actual.clone();
-        let matrix = SubMatrix {
-            data: &data,
-            stride,
-            offset,
-        };
-
-        reference_mul_add(&data, stride, offset, &mut expected, &input);
-        matrix.mul_add_avx(&mut actual, &input);
-        assert_equal(&actual, &expected);
+    #[cfg(target_arch = "x86_64")]
+    test_on_all_targets! {
+        fn avx_matches_reference() {
+            if !std::is_x86_feature_detected!("avx") {
+                eprintln!("skipping: no AVX");
+                return;
+            }
+            for case in cases() {
+                assert_values_match("avx", &case, &case.run_avx());
+            }
+        }
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), target_arch = "x86_64"))]
-    unsafe fn run_mul_add_avx2_respects_output_bounds_case() {
-        let rows = 4;
-        let stride = 10;
-        let offset = 9;
-        let data = make_data(rows, stride);
-        let input = vec![1.5, -2.0, 0.5, 3.0];
-        let mut actual = vec![5.0f32, 6.0, 7.0, 8.0];
-        let mut expected = actual.clone();
-        let matrix = SubMatrix {
-            data: &data,
-            stride,
-            offset,
-        };
-
-        reference_mul_add(&data, stride, offset, &mut expected, &input);
-        matrix.mul_add_avx2(&mut actual, &input);
-        assert_equal(&actual, &expected);
+    #[cfg(target_arch = "x86_64")]
+    test_on_all_targets! {
+        fn avx2_fma_matches_reference() {
+            if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
+                eprintln!("skipping: no AVX2+FMA");
+                return;
+            }
+            for case in cases() {
+                assert_values_match("avx2+fma", &case, &case.run_avx2_fma());
+            }
+        }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    test_on_all_targets! {
+        /// Without FMA the AVX kernel performs the same mul-then-add sequence as the scalar
+        /// loop, so it must be bit-identical: users with and without AVX get the same output.
+        fn avx_is_bit_identical_to_scalar() {
+            if !std::is_x86_feature_detected!("avx") {
+                return;
+            }
+            for case in cases() {
+                assert_eq!(case.run_scalar(), case.run_avx(), "{}", case.name);
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    test_on_all_targets! {
+        fn wasm_simd_matches_reference() {
+            for case in cases() {
+                assert_values_match("wasm-simd128", &case, &case.run_wasm());
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    test_on_all_targets! {
+        /// Same argument as for AVX: mul-then-add, so bit-identical to the scalar loop.
+        fn wasm_simd_is_bit_identical_to_scalar() {
+            for case in cases() {
+                assert_eq!(case.run_scalar(), case.run_wasm(), "{}", case.name);
+            }
+        }
+    }
+
+    /// Times every backend on the real model shapes and prints ns per call. A dev tool, not a
+    /// correctness check; run with
+    /// `cargo test --release kernel_timing_report -- --ignored --nocapture`.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn mul_add_matches_reference_native() {
-        run_mul_add_matches_reference_case();
-    }
+    #[ignore]
+    fn kernel_timing_report() {
+        use std::time::{Duration, Instant};
 
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn mul_add_respects_output_bounds_native() {
-        run_mul_add_respects_output_bounds_case();
-    }
-
-    #[cfg(all(not(target_arch = "wasm32"), target_arch = "x86_64"))]
-    #[test]
-    fn mul_add_avx_matches_reference() {
-        if !std::is_x86_feature_detected!("avx") {
-            return;
+        /// ns per `run()`, calibrated to take at least 30 ms in total.
+        fn measure(mut run: impl FnMut()) -> f64 {
+            let mut iters = 1u64;
+            loop {
+                let start = Instant::now();
+                for _ in 0..iters {
+                    run();
+                }
+                let elapsed = start.elapsed();
+                if elapsed >= Duration::from_millis(30) || iters >= 1 << 26 {
+                    return elapsed.as_secs_f64() * 1e9 / iters as f64;
+                }
+                iters *= 2;
+            }
         }
-        unsafe { run_mul_add_avx_matches_reference_case() };
-    }
 
-    #[cfg(all(not(target_arch = "wasm32"), target_arch = "x86_64"))]
-    #[test]
-    fn mul_add_avx2_matches_reference() {
-        if !std::is_x86_feature_detected!("avx2") {
-            return;
+        println!(
+            "{:>18} {:>6} {:>10} {:>10} {:>10}   {:>7}",
+            "shape", "MACs", "scalar ns", "avx ns", "fma ns", "best x"
+        );
+        for &(name, rows, stride, offset, columns) in MODEL_SHAPES.iter() {
+            let case = Case::new(name, rows, stride, offset, columns, 0, 7);
+            let (out, input) = case.clipped();
+            let m = case.matrix();
+            // Every timed call starts from a fresh copy of the biases; subtract that copy's cost.
+            let reset = measure(|| {
+                let o = out.clone();
+                std::hint::black_box(&o);
+            });
+            let scalar = measure(|| {
+                let mut o = out.clone();
+                std::hint::black_box(&mut o);
+                m.mul_add_scalar(&mut o, input);
+            }) - reset;
+            #[cfg(target_arch = "x86_64")]
+            let (avx, fma) = if std::is_x86_feature_detected!("avx") {
+                let avx = measure(|| {
+                    let mut o = out.clone();
+                    std::hint::black_box(&mut o);
+                    unsafe { m.mul_add_avx(&mut o, input) };
+                }) - reset;
+                let fma = if std::is_x86_feature_detected!("avx2")
+                    && std::is_x86_feature_detected!("fma")
+                {
+                    measure(|| {
+                        let mut o = out.clone();
+                        std::hint::black_box(&mut o);
+                        unsafe { m.mul_add_avx2_fma(&mut o, input) };
+                    }) - reset
+                } else {
+                    f64::NAN
+                };
+                (avx, fma)
+            } else {
+                (f64::NAN, f64::NAN)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let (avx, fma) = (f64::NAN, f64::NAN);
+
+            let best = [scalar, avx, fma]
+                .iter()
+                .filter(|t| t.is_finite())
+                .fold(f64::INFINITY, |a, b| a.min(*b));
+            println!(
+                "{:>18} {:>6} {:>10.1} {:>10.1} {:>10.1}   {:>6.2}x",
+                name,
+                rows * columns,
+                scalar,
+                avx,
+                fma,
+                scalar / best
+            );
         }
-        unsafe { run_mul_add_avx2_matches_reference_case() };
-    }
-
-    #[cfg(all(not(target_arch = "wasm32"), target_arch = "x86_64"))]
-    #[test]
-    fn mul_add_avx_respects_output_bounds() {
-        if !std::is_x86_feature_detected!("avx") {
-            return;
-        }
-        unsafe { run_mul_add_avx_respects_output_bounds_case() };
-    }
-
-    #[cfg(all(not(target_arch = "wasm32"), target_arch = "x86_64"))]
-    #[test]
-    fn mul_add_avx2_respects_output_bounds() {
-        if !std::is_x86_feature_detected!("avx2") {
-            return;
-        }
-        unsafe { run_mul_add_avx2_respects_output_bounds_case() };
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    #[wasm_bindgen_test::wasm_bindgen_test]
-    fn mul_add_matches_reference_wasm() {
-        run_mul_add_matches_reference_case();
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    #[wasm_bindgen_test::wasm_bindgen_test]
-    fn mul_add_respects_output_bounds_wasm() {
-        run_mul_add_respects_output_bounds_case();
     }
 }

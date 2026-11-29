@@ -24,12 +24,11 @@ pub use dasp;
 mod denoise;
 mod features;
 mod pitch;
-#[doc(hidden)]
-pub mod rnn;
+mod rnn;
 
 pub use denoise::DenoiseState;
 pub use features::DenoiseFeatures;
-pub use rnn::{RnnModel, SubMatrix};
+pub use rnn::RnnModel;
 #[cfg(feature = "dasp")]
 pub use signal::DenoiseSignal;
 

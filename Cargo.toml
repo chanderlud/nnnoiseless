@@ -64,6 +64,8 @@ rustfft = "6"
 
 [dev-dependencies]
 static_assertions = "1.1.0"
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3.70"
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
