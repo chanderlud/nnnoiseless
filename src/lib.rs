@@ -139,12 +139,6 @@ pub(crate) fn dct(out: &mut [f32], x: &[f32]) {
     }
 }
 
-fn apply_window(output: &mut [f32], input: &[f32]) {
-    for (x, &y, &w) in util::zip3(output, input, &*WINDOW) {
-        *x = y * w;
-    }
-}
-
 fn apply_window_in_place(xs: &mut [f32]) {
     for (x, &w) in xs.iter_mut().zip(&*WINDOW) {
         *x *= w;

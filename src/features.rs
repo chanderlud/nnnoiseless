@@ -17,9 +17,12 @@ use std::sync::{Arc, LazyLock};
 /// This is quite a large struct and should probably be kept behind some kind of pointer.
 #[derive(Clone)]
 pub struct DenoiseFeatures {
-    /// This stores some of the previous input. Currently, whenever we get new input we shift this
-    /// backwards and copy the new input at the end. It might be worth investigating a ring buffer.
-    input_mem: [f32; max(FRAME_SIZE, PITCH_BUF_SIZE)],
+    /// Mirrored ring buffer storing recent input history in two halves.
+    ///
+    /// The second half mirrors the first half to keep recent windows contiguous for the common
+    /// no-wrap case.
+    input_mem: [f32; INPUT_MEM_STORAGE_SIZE],
+    input_mem_head: usize,
     /// This is some sort of ring buffer, storing the last bunch of cepstra.
     cepstral_mem: [[f32; crate::NB_BANDS]; crate::CEPS_MEM],
     /// The index pointing to the most recent cepstrum in `cepstral_mem`. The previous cepstra are
@@ -55,7 +58,8 @@ const fn max(a: usize, b: usize) -> usize {
         b
     }
 }
-
+const INPUT_MEM_SIZE: usize = max(FRAME_SIZE, PITCH_BUF_SIZE);
+const INPUT_MEM_STORAGE_SIZE: usize = INPUT_MEM_SIZE * 2;
 type FftPlans = (Arc<dyn RealToComplex<f32>>, Arc<dyn ComplexToReal<f32>>);
 static FFT_PLANS: LazyLock<FftPlans> = LazyLock::new(|| {
     let mut planner = RealFftPlanner::<f32>::new();
@@ -74,7 +78,8 @@ impl DenoiseFeatures {
     pub fn new() -> DenoiseFeatures {
         let (fft_forward, fft_inverse) = fft_plans();
         DenoiseFeatures {
-            input_mem: [0.0; max(FRAME_SIZE, PITCH_BUF_SIZE)],
+            input_mem: [0.0; INPUT_MEM_STORAGE_SIZE],
+            input_mem_head: 0,
             cepstral_mem: [[0.0; NB_BANDS]; CEPS_MEM],
             mem_id: 0,
             mem_hp_x: [0.0; 2],
@@ -102,12 +107,15 @@ impl DenoiseFeatures {
     /// instead.
     pub fn shift_input(&mut self, input: &[f32]) {
         assert!(input.len() == FRAME_SIZE);
-        let new_idx = self.input_mem.len() - FRAME_SIZE;
-        for i in 0..new_idx {
-            self.input_mem[i] = self.input_mem[i + FRAME_SIZE];
-        }
-        for (x, y) in self.input_mem[new_idx..].iter_mut().zip(input) {
-            *x = *y;
+        let write_start = self.input_mem_head;
+        self.input_mem_head = (self.input_mem_head + FRAME_SIZE) % INPUT_MEM_SIZE;
+        let first_len = (INPUT_MEM_SIZE - write_start).min(FRAME_SIZE);
+        self.input_mem[write_start..write_start + first_len].copy_from_slice(&input[..first_len]);
+        self.mirror_primary_segment(write_start, first_len);
+        if first_len < FRAME_SIZE {
+            let second_len = FRAME_SIZE - first_len;
+            self.input_mem[..second_len].copy_from_slice(&input[first_len..]);
+            self.mirror_primary_segment(0, second_len);
         }
     }
 
@@ -115,15 +123,28 @@ impl DenoiseFeatures {
     /// high-pass filter.
     pub fn shift_and_filter_input(&mut self, input: &[f32]) {
         assert!(input.len() == FRAME_SIZE);
-        let new_idx = self.input_mem.len() - FRAME_SIZE;
-        for i in 0..new_idx {
-            self.input_mem[i] = self.input_mem[i + FRAME_SIZE];
+        let write_start = self.input_mem_head;
+        self.input_mem_head = (self.input_mem_head + FRAME_SIZE) % INPUT_MEM_SIZE;
+        let first_len = (INPUT_MEM_SIZE - write_start).min(FRAME_SIZE);
+        crate::util::BIQUAD_HP.filter(
+            &mut self.input_mem[write_start..write_start + first_len],
+            &mut self.mem_hp_x,
+            &input[..first_len],
+        );
+        self.mirror_primary_segment(write_start, first_len);
+        if first_len < FRAME_SIZE {
+            let second_len = FRAME_SIZE - first_len;
+            crate::util::BIQUAD_HP.filter(
+                &mut self.input_mem[..second_len],
+                &mut self.mem_hp_x,
+                &input[first_len..],
+            );
+            self.mirror_primary_segment(0, second_len);
         }
-        crate::util::BIQUAD_HP.filter(&mut self.input_mem[new_idx..], &mut self.mem_hp_x, input);
     }
 
     fn find_pitch(&mut self) -> usize {
-        let input = &self.input_mem[self.input_mem.len().checked_sub(PITCH_BUF_SIZE).unwrap()..];
+        let input = recent_input_slice(&self.input_mem, self.input_mem_head, PITCH_BUF_SIZE, 0);
         let (pitch, _gain) = self.pitch_finder.process(input);
         pitch
     }
@@ -136,8 +157,7 @@ impl DenoiseFeatures {
         let mut tmp = [0.0; NB_BANDS];
 
         transform_input(
-            &self.input_mem,
-            0,
+            recent_input_slice(&self.input_mem, self.input_mem_head, WINDOW_SIZE, 0),
             &mut self.window_buf,
             &self.fft_forward,
             &mut self.x,
@@ -146,8 +166,7 @@ impl DenoiseFeatures {
         let pitch_idx = self.find_pitch();
 
         transform_input(
-            &self.input_mem,
-            pitch_idx,
+            recent_input_slice(&self.input_mem, self.input_mem_head, WINDOW_SIZE, pitch_idx),
             &mut self.window_buf,
             &self.fft_forward,
             &mut self.p,
@@ -294,6 +313,14 @@ impl DenoiseFeatures {
             self.synthesis_mem[i] = self.window_buf[FRAME_SIZE + i];
         }
     }
+
+    fn mirror_primary_segment(&mut self, start: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let (primary, mirrored) = self.input_mem.split_at_mut(INPUT_MEM_SIZE);
+        mirrored[start..start + len].copy_from_slice(&primary[start..start + len]);
+    }
 }
 
 /// Fourier transforms the input.
@@ -301,14 +328,15 @@ impl DenoiseFeatures {
 /// The Fourier transform goes in `x` and the band energies go in `ex`.
 fn transform_input(
     input: &[f32],
-    lag: usize,
     window_buf: &mut [f32; WINDOW_SIZE],
     fft_forward: &Arc<dyn RealToComplex<f32>>,
     x: &mut [Complex],
     ex: &mut [f32],
 ) {
-    let input = &input[input.len().checked_sub(WINDOW_SIZE + lag).unwrap()..];
-    crate::apply_window(&mut window_buf[..], input);
+    debug_assert_eq!(input.len(), WINDOW_SIZE);
+    debug_assert_eq!(x.len(), FREQ_SIZE);
+    window_buf.copy_from_slice(input);
+    crate::apply_window_in_place(window_buf);
     fft_forward
         .process(window_buf, x)
         .expect("forward real FFT failed");
@@ -320,4 +348,101 @@ fn transform_input(
     }
 
     crate::compute_band_corr(ex, x, x);
+}
+
+fn recent_input_slice(
+    input_mem: &[f32; INPUT_MEM_STORAGE_SIZE],
+    input_head: usize,
+    len: usize,
+    lag: usize,
+) -> &[f32] {
+    assert!(len + lag <= INPUT_MEM_SIZE);
+    let start = INPUT_MEM_SIZE - (len + lag);
+    let idx = input_head + start;
+    &input_mem[idx..idx + len]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_frame(&mut self, frame: &mut [f32]) {
+            for x in frame.iter_mut() {
+                let mut v = self.0;
+                v ^= v << 13;
+                v ^= v >> 7;
+                v ^= v << 17;
+                self.0 = v;
+                *x = f32::from_bits(((v >> 40) & 0x007F_FFFF) as u32 | 0x3F80_0000) - 1.5;
+            }
+        }
+    }
+
+    /// Every window the denoiser reads must equal the corresponding tail of a plain history,
+    /// however the ring buffer's head is positioned. The head advances by FRAME_SIZE modulo
+    /// INPUT_MEM_SIZE, which are coprime-ish (gcd 32), so it visits 256 distinct offsets and the
+    /// first wrap lands mid-frame; 2_000 frames cycle through all of them many times.
+    fn assert_windows_match_history(features: &DenoiseFeatures, history: &[f32]) {
+        let head = features.input_mem_head;
+        assert_eq!(
+            recent_input_slice(&features.input_mem, head, PITCH_BUF_SIZE, 0),
+            &history[history.len() - PITCH_BUF_SIZE..],
+            "pitch buffer"
+        );
+        assert_eq!(
+            recent_input_slice(&features.input_mem, head, WINDOW_SIZE, 0),
+            &history[history.len() - WINDOW_SIZE..],
+            "fft window"
+        );
+        // PITCH_MAX_PERIOD is 768, so this spans the whole lag range the pitch search uses.
+        for lag in [1, 17, 100, 400, crate::PITCH_MAX_PERIOD] {
+            assert_eq!(
+                recent_input_slice(&features.input_mem, head, WINDOW_SIZE, lag),
+                &history[history.len() - WINDOW_SIZE - lag..history.len() - lag],
+                "fft window lagged by {}",
+                lag
+            );
+        }
+    }
+
+    #[test]
+    fn shift_input_ring_buffer_matches_a_plain_history() {
+        let mut features = DenoiseFeatures::new();
+        let mut history = Vec::new();
+        let mut rng = Rng(0xDEAD_BEEF);
+        let mut frame = [0.0f32; FRAME_SIZE];
+        for _ in 0..2_000 {
+            rng.next_frame(&mut frame);
+            features.shift_input(&frame);
+            history.extend_from_slice(&frame);
+            if history.len() >= PITCH_BUF_SIZE {
+                assert_windows_match_history(&features, &history);
+            }
+        }
+    }
+
+    #[test]
+    fn shift_and_filter_input_matches_filtering_whole_frames() {
+        // The filtered variant runs the high-pass over each frame in up to two pieces, split
+        // wherever the ring buffer wraps, with one shared filter state. That must give exactly
+        // the same samples as filtering each frame in one go.
+        let mut features = DenoiseFeatures::new();
+        let mut expected = Vec::new();
+        let mut reference_mem = [0.0f32; 2];
+        let mut rng = Rng(0xC0FF_EE00);
+        let mut frame = [0.0f32; FRAME_SIZE];
+        let mut filtered = vec![0.0f32; FRAME_SIZE];
+        for _ in 0..2_000 {
+            rng.next_frame(&mut frame);
+            features.shift_and_filter_input(&frame);
+            crate::util::BIQUAD_HP.filter(&mut filtered, &mut reference_mem, &frame);
+            expected.extend_from_slice(&filtered);
+            if expected.len() >= PITCH_BUF_SIZE {
+                assert_windows_match_history(&features, &expected);
+            }
+        }
+    }
 }

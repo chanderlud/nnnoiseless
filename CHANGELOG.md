@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `DenoiseFeatures::x` and `DenoiseFeatures::p` are now `Vec<Complex<f32>>`
   (from `num-complex`) instead of `easyfft::DynRealDft<f32>`. `easyfft` is replaced by
   `realfft` and `rustfft` directly, which lets wasm32 builds enable rustfft's `wasm_simd`.
+- `DenoiseFeatures` keeps its input history in a mirrored ring buffer instead of shifting
+  the whole buffer on every frame.
 
 ### Fixed
 - `cargo test --no-default-features` and `--features dasp` now build: the dasp-dependent test
