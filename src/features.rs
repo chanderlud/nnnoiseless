@@ -9,7 +9,8 @@ use crate::{
     Complex, CEPS_MEM, FRAME_SIZE, FREQ_SIZE, NB_BANDS, NB_DELTA_CEPS, NB_FEATURES, PITCH_BUF_SIZE,
     WINDOW_SIZE, WNORM,
 };
-use easyfft::{dyn_size::realfft::DynRealDft, prelude::*};
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
+use std::sync::{Arc, LazyLock};
 
 /// Contains the necessary state to compute the features of audio input and synthesize the output.
 ///
@@ -30,9 +31,11 @@ pub struct DenoiseFeatures {
 
     // What follows are various buffers. The names are cryptic, but they follow a pattern.
     /// The Fourier transform of the most recent frame of input.
-    pub x: DynRealDft<f32>,
+    pub x: Vec<Complex>,
     /// The Fourier transform of a pitch-period-shifted window of input.
-    pub p: DynRealDft<f32>,
+    pub p: Vec<Complex>,
+    fft_forward: Arc<dyn RealToComplex<f32>>,
+    fft_inverse: Arc<dyn ComplexToReal<f32>>,
     /// The band energies of `x` (the signal).
     pub ex: [f32; NB_BANDS],
     /// The band energies of `p` (the signal, lagged by one pitch period).
@@ -53,9 +56,23 @@ const fn max(a: usize, b: usize) -> usize {
     }
 }
 
+type FftPlans = (Arc<dyn RealToComplex<f32>>, Arc<dyn ComplexToReal<f32>>);
+static FFT_PLANS: LazyLock<FftPlans> = LazyLock::new(|| {
+    let mut planner = RealFftPlanner::<f32>::new();
+    (
+        planner.plan_fft_forward(WINDOW_SIZE),
+        planner.plan_fft_inverse(WINDOW_SIZE),
+    )
+});
+
+fn fft_plans() -> &'static FftPlans {
+    &FFT_PLANS
+}
+
 impl DenoiseFeatures {
     /// Creates a new, empty, `DenoiseFeatures`.
     pub fn new() -> DenoiseFeatures {
+        let (fft_forward, fft_inverse) = fft_plans();
         DenoiseFeatures {
             input_mem: [0.0; max(FRAME_SIZE, PITCH_BUF_SIZE)],
             cepstral_mem: [[0.0; NB_BANDS]; CEPS_MEM],
@@ -63,8 +80,10 @@ impl DenoiseFeatures {
             mem_hp_x: [0.0; 2],
             synthesis_mem: [0.0; FRAME_SIZE],
             window_buf: [0.0; WINDOW_SIZE],
-            x: DynRealDft::new(0.0, &[Complex::default(); FREQ_SIZE - 1], WINDOW_SIZE),
-            p: DynRealDft::new(0.0, &[Complex::default(); FREQ_SIZE - 1], WINDOW_SIZE),
+            x: vec![Complex::default(); FREQ_SIZE],
+            p: vec![Complex::default(); FREQ_SIZE],
+            fft_forward: Arc::clone(fft_forward),
+            fft_inverse: Arc::clone(fft_inverse),
             ex: [0.0; NB_BANDS],
             ep: [0.0; NB_BANDS],
             exp: [0.0; NB_BANDS],
@@ -120,6 +139,7 @@ impl DenoiseFeatures {
             &self.input_mem,
             0,
             &mut self.window_buf,
+            &self.fft_forward,
             &mut self.x,
             &mut self.ex,
         );
@@ -129,6 +149,7 @@ impl DenoiseFeatures {
             &self.input_mem,
             pitch_idx,
             &mut self.window_buf,
+            &self.fft_forward,
             &mut self.p,
             &mut self.ep,
         );
@@ -236,15 +257,8 @@ impl DenoiseFeatures {
         }
         crate::interp_band_gain(&mut rf[..], &r[..]);
         let rf: &mut [f32] = &mut rf;
-        *self.x.get_offset_mut() += self.p.get_offset() * rf[0];
-        for ((x, p), rf) in self
-            .x
-            .get_frequency_bins_mut()
-            .iter_mut()
-            .zip(self.p.get_frequency_bins())
-            .zip(rf[1..].iter())
-        {
-            *x += p * rf;
+        for i in 0..FREQ_SIZE {
+            self.x[i] += self.p[i] * rf[i];
         }
 
         let mut new_e = [0.0; NB_BANDS];
@@ -253,15 +267,22 @@ impl DenoiseFeatures {
             r[i] = (self.ex[i] / (1e-8 + new_e[i])).sqrt();
         }
         crate::interp_band_gain(&mut rf[..], &r[..]);
-        self.x *= &*rf;
+        for i in 0..FREQ_SIZE {
+            self.x[i] *= rf[i];
+        }
     }
 
     pub(crate) fn apply_gain(&mut self, gain: &[f32; FREQ_SIZE]) {
-        self.x *= gain as &[f32];
+        for (x, g) in self.x.iter_mut().zip(gain.iter()) {
+            *x *= *g;
+        }
     }
 
     pub(crate) fn frame_synthesis(&mut self, out: &mut [f32]) {
-        self.x.real_ifft_using(&mut self.window_buf);
+        let fft_inverse = Arc::clone(&self.fft_inverse);
+        fft_inverse
+            .process(&mut self.x, &mut self.window_buf)
+            .expect("inverse real FFT failed");
         // Not too sure why this scaling factor is introduced
         for x in &mut self.window_buf {
             *x /= 2.0;
@@ -282,16 +303,21 @@ fn transform_input(
     input: &[f32],
     lag: usize,
     window_buf: &mut [f32; WINDOW_SIZE],
-    x: &mut DynRealDft<f32>,
+    fft_forward: &Arc<dyn RealToComplex<f32>>,
+    x: &mut [Complex],
     ex: &mut [f32],
 ) {
     let input = &input[input.len().checked_sub(WINDOW_SIZE + lag).unwrap()..];
     crate::apply_window(&mut window_buf[..], input);
-    window_buf.real_fft_using(x);
+    fft_forward
+        .process(window_buf, x)
+        .expect("forward real FFT failed");
 
     // In the original RNNoise code, the forward transform is normalized and the inverse
-    // tranform isn't. `rustfft` doesn't normalize either one, so we do it ourselves.
-    *x *= *WNORM;
+    // transform isn't. `realfft` doesn't normalize either one, so we do it ourselves.
+    for i in 0..FREQ_SIZE {
+        x[i] *= *WNORM;
+    }
 
     crate::compute_band_corr(ex, x, x);
 }
