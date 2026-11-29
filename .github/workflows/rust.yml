@@ -65,3 +65,16 @@ jobs:
       env:
         CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
         RUSTFLAGS: -Ctarget-feature=+simd128
+
+  aarch64:
+    # NEON is part of the baseline aarch64 target, so its kernel is always compiled in, but it
+    # only ever runs on arm64 hardware. Public repositories get arm64 runners for free; run the
+    # suite there so the kernel is actually executed.
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: Run tests
+      run: cargo test --verbose
+    - name: Run tests without default features
+      run: cargo test --verbose --no-default-features

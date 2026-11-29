@@ -416,10 +416,11 @@ impl<'a> SubMatrix<'a> {
     /// Inputs beyond the matrix's row count and outputs at or past column `stride` are left
     /// alone, so callers may pass buffers larger than the matrix covers.
     ///
-    /// The backend is chosen at run time on x86_64 and at compile time on wasm32 (the `simd128`
-    /// target feature); everywhere else a portable scalar loop is used. Backends differ only in
-    /// floating-point rounding: the fused-multiply-add backend rounds each product-add once
-    /// instead of twice, so its results stay within a few ulps of the scalar loop.
+    /// The backend is chosen at run time on x86_64, and at compile time on wasm32 (the `simd128`
+    /// target feature) and aarch64 (`neon`, which is part of the baseline target); everywhere
+    /// else a portable scalar loop is used. Backends differ only in floating-point rounding:
+    /// the fused-multiply-add backends round each product-add once instead of twice, so their
+    /// results stay within a few ulps of the scalar loop.
     #[inline]
     fn mul_add(&self, output: &mut [f32], input: &[f32]) {
         let input_len = input.len().min(self.rows());
@@ -448,6 +449,14 @@ impl<'a> SubMatrix<'a> {
             // SAFETY: the `simd128` target feature is enabled for the whole crate.
             unsafe {
                 return self.mul_add_wasm(output, input);
+            }
+        }
+
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            // SAFETY: NEON is part of the baseline aarch64 target, so every CPU has it.
+            unsafe {
+                return self.mul_add_neon(output, input);
             }
         }
 
@@ -607,6 +616,52 @@ impl<'a> SubMatrix<'a> {
                     out.add(4 * k) as *mut _,
                     f32x4_add(v128_load(out.add(4 * k) as *const _), acc),
                 );
+            }
+            col += CHUNK;
+        }
+
+        self.mul_add_scalar_from(output, input, col)
+    }
+
+    /// aarch64 NEON kernel: 16 columns at a time as four 4-wide accumulators.
+    ///
+    /// NEON is part of the baseline aarch64 target, so unlike x86_64 this needs no run-time
+    /// dispatch. Like the AVX2+FMA kernel it accumulates with fused multiply-adds.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[target_feature(enable = "neon")]
+    unsafe fn mul_add_neon(&self, output: &mut [f32], input: &[f32]) {
+        use core::arch::aarch64::*;
+
+        let base = self.offset;
+        let stride = self.stride;
+        let data = self.data.as_ptr();
+        const CHUNK: usize = 16;
+        let mut col = 0;
+
+        while col + CHUNK <= output.len() {
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let mut acc2 = vdupq_n_f32(0.0);
+            let mut acc3 = vdupq_n_f32(0.0);
+
+            for (row, &x) in input.iter().enumerate() {
+                // SAFETY: `base + col + CHUNK <= stride` and `row < rows`, so this reads 16
+                // bytes inside `self.data`.
+                let w = vld1q_s8(data.add(row * stride + base + col));
+                let x = vdupq_n_f32(x);
+                // Sign-extend i8 -> i16 -> i32 -> f32, four lanes at a time.
+                let w16_lo = vmovl_s8(vget_low_s8(w));
+                let w16_hi = vmovl_high_s8(w);
+                acc0 = vfmaq_f32(acc0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w16_lo))), x);
+                acc1 = vfmaq_f32(acc1, vcvtq_f32_s32(vmovl_high_s16(w16_lo)), x);
+                acc2 = vfmaq_f32(acc2, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w16_hi))), x);
+                acc3 = vfmaq_f32(acc3, vcvtq_f32_s32(vmovl_high_s16(w16_hi)), x);
+            }
+
+            // SAFETY: `col + CHUNK <= output.len()`, so these address 16 f32 inside `output`.
+            let out = output[col..].as_mut_ptr();
+            for (k, acc) in [acc0, acc1, acc2, acc3].iter().copied().enumerate() {
+                vst1q_f32(out.add(4 * k), vaddq_f32(vld1q_f32(out.add(4 * k)), acc));
             }
             col += CHUNK;
         }
@@ -828,6 +883,13 @@ mod tests {
             unsafe { self.matrix().mul_add_wasm(&mut out, input) };
             out
         }
+
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        fn run_neon(&self) -> Vec<f32> {
+            let (mut out, input) = self.clipped();
+            unsafe { self.matrix().mul_add_neon(&mut out, input) };
+            out
+        }
     }
 
     /// Model shapes plus awkward ones: every SIMD tail length, the last column, offsets past
@@ -1025,6 +1087,17 @@ mod tests {
         }
     }
 
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    test_on_all_targets! {
+        /// NEON is the one backend that is always present on its target, so the dispatch test
+        /// above already exercises it; this pins the kernel itself to the f64 reference.
+        fn neon_matches_reference() {
+            for case in cases() {
+                assert_values_match("neon", &case, &case.run_neon());
+            }
+        }
+    }
+
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     test_on_all_targets! {
         /// Same argument as for AVX: mul-then-add, so bit-identical to the scalar loop.
@@ -1037,6 +1110,9 @@ mod tests {
 
     /// Times every backend on the real model shapes and prints ns per call. A dev tool, not a
     /// correctness check; run with
+    /// `cargo test --release kernel_timing_report -- --ignored --nocapture`.
+    /// Times every backend compiled in on the real model shapes and prints ns per call. A dev
+    /// tool, not a correctness check; run with
     /// `cargo test --release kernel_timing_report -- --ignored --nocapture`.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -1061,8 +1137,8 @@ mod tests {
         }
 
         println!(
-            "{:>18} {:>6} {:>10} {:>10} {:>10}   {:>7}",
-            "shape", "MACs", "scalar ns", "avx ns", "fma ns", "best x"
+            "{:>18} {:>6} {:>10}   {:<40} {:>7}",
+            "shape", "MACs", "scalar ns", "other backends, ns", "best x"
         );
         for &(name, rows, stride, offset, columns) in MODEL_SHAPES.iter() {
             let case = Case::new(name, rows, stride, offset, columns, 0, 7);
@@ -1073,47 +1149,57 @@ mod tests {
                 let o = out.clone();
                 std::hint::black_box(&o);
             });
+            let mut backends: Vec<(&str, f64)> = Vec::new();
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::is_x86_feature_detected!("avx") {
+                    backends.push((
+                        "avx",
+                        measure(|| {
+                            let mut o = out.clone();
+                            std::hint::black_box(&mut o);
+                            unsafe { m.mul_add_avx(&mut o, input) };
+                        }) - reset,
+                    ));
+                }
+                if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                    backends.push((
+                        "avx2+fma",
+                        measure(|| {
+                            let mut o = out.clone();
+                            std::hint::black_box(&mut o);
+                            unsafe { m.mul_add_avx2_fma(&mut o, input) };
+                        }) - reset,
+                    ));
+                }
+            }
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            backends.push((
+                "neon",
+                measure(|| {
+                    let mut o = out.clone();
+                    std::hint::black_box(&mut o);
+                    unsafe { m.mul_add_neon(&mut o, input) };
+                }) - reset,
+            ));
+
             let scalar = measure(|| {
                 let mut o = out.clone();
                 std::hint::black_box(&mut o);
                 m.mul_add_scalar(&mut o, input);
             }) - reset;
-            #[cfg(target_arch = "x86_64")]
-            let (avx, fma) = if std::is_x86_feature_detected!("avx") {
-                let avx = measure(|| {
-                    let mut o = out.clone();
-                    std::hint::black_box(&mut o);
-                    unsafe { m.mul_add_avx(&mut o, input) };
-                }) - reset;
-                let fma = if std::is_x86_feature_detected!("avx2")
-                    && std::is_x86_feature_detected!("fma")
-                {
-                    measure(|| {
-                        let mut o = out.clone();
-                        std::hint::black_box(&mut o);
-                        unsafe { m.mul_add_avx2_fma(&mut o, input) };
-                    }) - reset
-                } else {
-                    f64::NAN
-                };
-                (avx, fma)
-            } else {
-                (f64::NAN, f64::NAN)
-            };
-            #[cfg(not(target_arch = "x86_64"))]
-            let (avx, fma) = (f64::NAN, f64::NAN);
-
-            let best = [scalar, avx, fma]
+            let best = backends.iter().fold(scalar, |a, b| a.min(b.1));
+            let cells: Vec<String> = backends
                 .iter()
-                .filter(|t| t.is_finite())
-                .fold(f64::INFINITY, |a, b| a.min(*b));
+                .map(|(backend, ns)| format!("{backend} {ns:.1}"))
+                .collect();
             println!(
-                "{:>18} {:>6} {:>10.1} {:>10.1} {:>10.1}   {:>6.2}x",
+                "{:>18} {:>6} {:>10.1}   {:<40} {:>6.2}x",
                 name,
                 rows * columns,
                 scalar,
-                avx,
-                fma,
+                cells.join("  "),
                 scalar / best
             );
         }

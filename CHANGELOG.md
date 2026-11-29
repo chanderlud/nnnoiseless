@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - SIMD kernels for the neural network's weight-matrix multiply-accumulate: AVX and AVX2+FMA
-  with run-time dispatch on x86_64, wasm32 `simd128` when that target feature is enabled, and
-  a scalar loop elsewhere that the compiler can vectorise. On an AVX2 machine this roughly
-  halves the time spent per frame; see the README.
+  with run-time dispatch on x86_64, a NEON kernel on aarch64, wasm32 `simd128` when that
+  target feature is enabled, and a scalar loop elsewhere that the compiler can vectorise. On
+  an AVX2 machine this roughly halves the time spent per frame; see the README.
 - End-to-end benchmarks (`cargo bench`) and a kernel test suite checked against an f64
   reference.
 - `examples/batch_denoise_wav.rs` denoises a directory of 48 kHz WAV files.

@@ -100,8 +100,10 @@ hand-written kernels:
   ```
 
   Without it you get the scalar loop.
-- Everywhere else (including aarch64) the scalar loop is written so the compiler can
-  vectorise it with the target's baseline instructions.
+- On `aarch64` the NEON kernel is always used: NEON and fused multiply-add are part of the
+  baseline target, so no flags or run-time detection are involved.
+- Everywhere else the scalar loop is written so the compiler can vectorise it with the
+  target's baseline instructions.
 
 All backends compute the same sums; they differ only in floating-point rounding, and every
 backend except the FMA one produces bit-identical results.
