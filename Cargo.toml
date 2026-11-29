@@ -37,10 +37,6 @@ required-features = ["train"]
 name = "batch_denoise_wav"
 required-features = ["anyhow", "hound"]
 
-[[test]]
-name = "cli"
-required-features = ["bin"]
-
 [[bench]]
 name = "sin"
 harness = false
@@ -52,6 +48,10 @@ harness = false
 [[bench]]
 name = "native_nnnoiseless"
 harness = false
+
+[[test]]
+name = "cli"
+required-features = ["bin"]
 
 [dependencies]
 anyhow = { version = "1.0.55", optional = true }
