@@ -117,11 +117,7 @@ fn process_wav_file(input_path: &Path, output_path: &Path, model: &RnnModel) -> 
     let mut writer = WavWriter::create(output_path, output_spec)
         .with_context(|| format!("Failed to create output wav {:?}", output_path))?;
 
-    let frames = denoised_per_channel
-        .iter()
-        .map(Vec::len)
-        .min()
-        .unwrap_or(0);
+    let frames = denoised_per_channel.iter().map(Vec::len).min().unwrap_or(0);
     for frame_idx in 0..frames {
         for ch in 0..channels {
             let sample = denoised_per_channel[ch][frame_idx]

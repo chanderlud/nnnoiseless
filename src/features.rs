@@ -6,8 +6,8 @@
 //! neural nets.
 
 use crate::{
-    Complex, CEPS_MEM, FRAME_SIZE, FREQ_SIZE, NB_BANDS, NB_DELTA_CEPS, NB_FEATURES,
-    PITCH_BUF_SIZE, WINDOW_SIZE, WNORM,
+    Complex, CEPS_MEM, FRAME_SIZE, FREQ_SIZE, NB_BANDS, NB_DELTA_CEPS, NB_FEATURES, PITCH_BUF_SIZE,
+    WINDOW_SIZE, WNORM,
 };
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use std::sync::{Arc, LazyLock};
@@ -60,17 +60,17 @@ const fn max(a: usize, b: usize) -> usize {
 }
 const INPUT_MEM_SIZE: usize = max(FRAME_SIZE, PITCH_BUF_SIZE);
 const INPUT_MEM_STORAGE_SIZE: usize = INPUT_MEM_SIZE * 2;
-type FftPlans = (
-    Arc<dyn RealToComplex<f32>>,
-    Arc<dyn ComplexToReal<f32>>,
-);
+type FftPlans = (Arc<dyn RealToComplex<f32>>, Arc<dyn ComplexToReal<f32>>);
 static FFT_PLANS: LazyLock<FftPlans> = LazyLock::new(|| {
-        let mut planner = RealFftPlanner::<f32>::new();
-        (
-            planner.plan_fft_forward(WINDOW_SIZE),
-            planner.plan_fft_inverse(WINDOW_SIZE),
-        )
-    })
+    let mut planner = RealFftPlanner::<f32>::new();
+    (
+        planner.plan_fft_forward(WINDOW_SIZE),
+        planner.plan_fft_inverse(WINDOW_SIZE),
+    )
+});
+
+fn fft_plans() -> &'static FftPlans {
+    &FFT_PLANS
 }
 
 impl DenoiseFeatures {
@@ -321,7 +321,6 @@ impl DenoiseFeatures {
         let (primary, mirrored) = self.input_mem.split_at_mut(INPUT_MEM_SIZE);
         mirrored[start..start + len].copy_from_slice(&primary[start..start + len]);
     }
-
 }
 
 /// Fourier transforms the input.
