@@ -6,12 +6,11 @@
 //! neural nets.
 
 use crate::{
-    common, Complex, CEPS_MEM, FRAME_SIZE, FREQ_SIZE, NB_BANDS, NB_DELTA_CEPS, NB_FEATURES,
-    PITCH_BUF_SIZE, WINDOW_SIZE,
+    Complex, CEPS_MEM, FRAME_SIZE, FREQ_SIZE, NB_BANDS, NB_DELTA_CEPS, NB_FEATURES,
+    PITCH_BUF_SIZE, WINDOW_SIZE, WNORM,
 };
-use once_cell::sync::OnceCell;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// Contains the necessary state to compute the features of audio input and synthesize the output.
 ///
@@ -65,10 +64,7 @@ type FftPlans = (
     Arc<dyn RealToComplex<f32>>,
     Arc<dyn ComplexToReal<f32>>,
 );
-static FFT_PLANS: OnceCell<FftPlans> = OnceCell::new();
-
-fn fft_plans() -> &'static FftPlans {
-    FFT_PLANS.get_or_init(|| {
+static FFT_PLANS: LazyLock<FftPlans> = LazyLock::new(|| {
         let mut planner = RealFftPlanner::<f32>::new();
         (
             planner.plan_fft_forward(WINDOW_SIZE),
@@ -348,9 +344,8 @@ fn transform_input(
 
     // In the original RNNoise code, the forward transform is normalized and the inverse
     // transform isn't. `realfft` doesn't normalize either one, so we do it ourselves.
-    let norm = common().wnorm;
     for i in 0..FREQ_SIZE {
-        x[i] *= norm;
+        x[i] *= *WNORM;
     }
 
     crate::compute_band_corr(ex, x, x);
