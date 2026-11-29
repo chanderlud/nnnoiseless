@@ -69,5 +69,8 @@ static_assertions = "1.1.0"
 rustfft = { version = "6", features = ["wasm_simd"] }
 realfft = { version = "3.5", features = ["wasm_simd"] }
 
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3.70"
+
 [package.metadata.capi]
 header_name = "rnnoise"

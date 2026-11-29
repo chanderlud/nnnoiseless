@@ -5,6 +5,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- A test suite for the weight-matrix multiply-accumulate at the heart of the dense and GRU
+  layers, checked against an f64 reference on the built-in model's shapes, every SIMD tail
+  length, and the i8 sign-extension edges, plus an ignored `kernel_timing_report` test that
+  prints per-kernel timings.
+
 ### Changed
 - **Breaking:** `DenoiseFeatures::x` and `DenoiseFeatures::p` are now `Vec<Complex<f32>>`
   (from `num-complex`) instead of `easyfft::DynRealDft<f32>`. `easyfft` is replaced by
@@ -15,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The DCT normalisation constant is precomputed.
 
 ### Fixed
+- `SubMatrix::mul_add` with an `offset` at or past `stride` adds nothing instead of panicking.
 - `cargo test --no-default-features` and `--features dasp` now build: the dasp-dependent test
   and the CLI integration test are gated on the features they need.
 
